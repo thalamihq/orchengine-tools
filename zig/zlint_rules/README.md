@@ -37,6 +37,57 @@ compatibility fork. Custom rules and project policy live here.
   `*_test_support`/`*_test_fixtures`/`*_test_fixture` variants) are errors,
   with no allowlist.
 - `no_deprecated.zig` — deprecated Zig 0.17.1 std APIs, with replacements
+- `comment_history.zig` — ticket and PR references, review finding IDs, and
+  change-history phrases in `//`, `///`, and `//!` comments
+- `module_doc_length.zig` — caps the leading `//!` module doc at `max_lines`
+  non-blank lines
+
+## Comment rules
+
+Both rules are off by default and enabled from `zlint.json`. They keep comments
+describing the code as it is; git and the ticket hold history.
+
+### `comment-history`
+
+```json
+"comment-history": ["error", {
+  "issue_references": true,
+  "finding_ids": true,
+  "phrases": ["split out of", "moved from"]
+}]
+```
+
+- `issue_references` (default `true`): `#<n>` with 2 to 5 digits as a standalone
+  token, `owner/repo#<n>`, `repo-name#<n>`, and `github.com` URLs ending in
+  `/issues/<n>` or `/pull/<n>`. Hex colors (`#0f0f0f`, `#abc123`, `#123456`),
+  `&#123;`, and `#1` to `#9` are not matched; an all-digit three- or four-digit
+  color such as `#000` is indistinguishable from a ticket number and is.
+- `finding_ids` (default `true`): `R<n>` or `F<n>` (1 to 3 digits) in review
+  form only: `(R7)` or `(F3, F4)`, after the word `review` or `finding`
+  (`review R7`, `finding F3`), or at the start of the comment as `R7:` / `F3:`.
+  A bare `R2` is never matched.
+- `phrases`: case-insensitive, word-boundary phrases. The option **replaces** the
+  default list; `[]` turns phrase checking off. The default list is "split out
+  of", "moved from", "renamed from", "previously", "pre-existing", and "used
+  to" after a pronoun ("it", "this", "that", "which", "they"). A bare "used to"
+  is not listed: "a store used to check an owner" is far more common than the
+  habitual sense. "no longer" and "moved to" are not listed either; on a real
+  codebase they mostly describe present state or data movement. Add them to
+  `phrases` to flag them.
+
+Only comment text is scanned; string, character, and multiline-string
+literals are skipped. One diagnostic is reported per comment line, at the
+earliest match.
+
+### `module-doc-length`
+
+```json
+"module-doc-length": ["error", { "max_lines": 10 }]
+```
+
+`max_lines` (default `10`) is the most non-blank lines the leading `//!` module
+doc may have. Bare `//!` separator lines and plain `//` header comments do not
+count. The diagnostic points at the first line over the limit.
 
 ## Path options
 
