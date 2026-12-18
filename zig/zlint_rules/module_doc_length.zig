@@ -82,7 +82,7 @@ pub fn runOnce(self: *const ModuleDocLength, ctx: *LinterContext) void {
 
         count += 1;
         if (count == self.max_lines + 1) {
-            const start = offset + (mem.indexOf(u8, raw, "//!") orelse 0);
+            const start = offset + (mem.find(u8, raw, "//!") orelse 0);
             first_excess = Span.new(@intCast(start), @intCast(offset + mem.trimEnd(u8, raw, "\r").len));
         }
     }

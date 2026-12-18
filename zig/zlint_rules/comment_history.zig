@@ -231,7 +231,7 @@ fn earliest(a: ?Match, b: ?Match) ?Match {
 // ---------------------------------------------------------------------------
 
 fn lineEnd(source: []const u8, from: usize) usize {
-    return mem.indexOfScalarPos(u8, source, from, '\n') orelse source.len;
+    return mem.findScalarPos(u8, source, from, '\n') orelse source.len;
 }
 
 /// Skip a string or character literal that opens at `at`. Both end at the
@@ -278,7 +278,7 @@ const max_issue_digits = 5;
 
 fn findIssueReference(body: []const u8) ?Match {
     var from: usize = 0;
-    while (mem.indexOfScalarPos(u8, body, from, '#')) |hash| {
+    while (mem.findScalarPos(u8, body, from, '#')) |hash| {
         from = hash + 1;
         const digits = digitRun(body, hash + 1);
         if (digits < min_issue_digits or digits > max_issue_digits) continue;
@@ -300,11 +300,11 @@ fn ownerRepoStart(body: []const u8, hash: usize) ?usize {
     var start = hash;
     while (start > 0 and isRepoChar(body[start - 1])) start -= 1;
     const token = body[start..hash];
-    const slash = mem.indexOfScalar(u8, token, '/') orelse {
-        return if (mem.indexOfScalar(u8, token, '-') != null) start else null;
+    const slash = mem.findScalar(u8, token, '/') orelse {
+        return if (mem.findScalar(u8, token, '-') != null) start else null;
     };
     if (slash == 0 or slash + 1 == token.len) return null;
-    if (mem.indexOfScalarPos(u8, token, slash + 1, '/') != null) return null;
+    if (mem.findScalarPos(u8, token, slash + 1, '/') != null) return null;
     return start;
 }
 
@@ -324,7 +324,7 @@ fn findIssueUrl(body: []const u8) ?Match {
 
 fn findUrlNeedle(body: []const u8, needle: []const u8) ?Match {
     var from: usize = 0;
-    while (mem.indexOfPos(u8, body, from, needle)) |at| {
+    while (mem.findPos(u8, body, from, needle)) |at| {
         from = at + needle.len;
         const digits = digitRun(body, from);
         if (digits == 0) continue;
@@ -333,7 +333,7 @@ fn findUrlNeedle(body: []const u8, needle: []const u8) ?Match {
 
         var start = at;
         while (start > 0 and !isUrlBoundary(body[start - 1])) start -= 1;
-        if (mem.indexOf(u8, body[start..at], "github.com") == null) continue;
+        if (mem.find(u8, body[start..at], "github.com") == null) continue;
         return .{ .start = start, .end = end };
     }
     return null;
@@ -346,7 +346,7 @@ const max_commit_digits = 40;
 /// A commit URL on any host: `/commit/` and 7 to 40 hex digits ending the URL.
 fn findCommitUrl(body: []const u8) ?Match {
     var from: usize = 0;
-    while (mem.indexOfPos(u8, body, from, commit_needle)) |at| {
+    while (mem.findPos(u8, body, from, commit_needle)) |at| {
         from = at + commit_needle.len;
         var end = from;
         while (end < body.len and ascii.isHex(body[end])) end += 1;
@@ -356,7 +356,7 @@ fn findCommitUrl(body: []const u8) ?Match {
 
         var start = at;
         while (start > 0 and !isUrlBoundary(body[start - 1])) start -= 1;
-        if (mem.indexOf(u8, body[start..at], "://") == null) continue;
+        if (mem.find(u8, body[start..at], "://") == null) continue;
         return .{ .start = start, .end = end };
     }
     return null;
@@ -409,7 +409,7 @@ fn findLeadingId(body: []const u8) ?Match {
 /// `(R7)` or `(F3, F4)`.
 fn findParenthesizedIds(body: []const u8) ?Match {
     var from: usize = 0;
-    while (mem.indexOfScalarPos(u8, body, from, '(')) |open| {
+    while (mem.findScalarPos(u8, body, from, '(')) |open| {
         from = open + 1;
         const end = idList(body, open + 1) orelse continue;
         if (end >= body.len or body[end] != ')') continue;
