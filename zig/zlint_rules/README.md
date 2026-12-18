@@ -59,7 +59,8 @@ describing the code as it is; git and the ticket hold history.
 
 - `issue_references` (default `true`): `#<n>` with 2 to 5 digits as a standalone
   token, `owner/repo#<n>`, `repo-name#<n>`, and `github.com` URLs ending in
-  `/issues/<n>` or `/pull/<n>`. Hex colors (`#0f0f0f`, `#abc123`, `#123456`),
+  `/issues/<n>` or `/pull/<n>`, and commit URLs on any host (`/commit/` and 7
+  to 40 hex digits). Hex colors (`#0f0f0f`, `#abc123`, `#123456`),
   `&#123;`, and `#1` to `#9` are not matched; an all-digit three- or four-digit
   color such as `#000` is indistinguishable from a ticket number and is.
 - `finding_ids` (default `true`): `R<n>` or `F<n>` (1 to 3 digits) in review
@@ -68,8 +69,11 @@ describing the code as it is; git and the ticket hold history.
   A bare `R2` is never matched.
 - `phrases`: case-insensitive, word-boundary phrases. The option **replaces** the
   default list; `[]` turns phrase checking off. The default list is "split out
-  of", "moved from", "renamed from", "previously", "pre-existing", and "used
-  to" after a pronoun ("it", "this", "that", "which", "they"). A bare "used to"
+  of", "split from", "moved from", "moved here", "renamed from", "previously",
+  "the fix", "callers are unchanged", "pre-existing", and "used to" after a
+  pronoun ("it", "this", "that", "which", "they"). A hyphen after a phrase
+  continues the word, so "the fix-up" is not matched. A phrase is matched within
+  one comment line, so a phrase wrapped across lines is missed. A bare "used to"
   is not listed: "a store used to check an owner" is far more common than the
   habitual sense. "no longer" and "moved to" are not listed either; on a real
   codebase they mostly describe present state or data movement. Add them to

@@ -26,7 +26,9 @@
 //! - `owner/repo#<n>` and `repo-name#<n>` (a hyphenated repository name), with
 //!   the same digit rule.
 //! - A URL that contains `github.com` and ends in `/issues/<n>` or `/pull/<n>`.
-//!   A link to any other site is not matched.
+//!   An issue or merge-request link to any other site is not matched.
+//! - A commit URL on any host: `/commit/` followed by 7 to 40 hex digits, such
+//!   as `https://codeberg.org/ziglang/zig/commit/25b282d6`.
 //!
 //! ### Review finding IDs
 //!
@@ -46,10 +48,12 @@
 //! rather than extending it, and an empty list turns phrase checking off. The
 //! default list is:
 //!
-//! - `split out of`
-//! - `moved from`
+//! - `split out of`, `split from`
+//! - `moved from`, `moved here`
 //! - `renamed from`
 //! - `previously`
+//! - `the fix`
+//! - `callers are unchanged`
 //! - `it used to`, `this used to`, `that used to`, `which used to`,
 //!   `they used to`
 //! - `pre-existing`
@@ -64,6 +68,9 @@
 //! on a real codebase they mostly describe the present state ("a claimed row is
 //! no longer parked") or a data move ("ownership moved to the queue"). Add them
 //! to `phrases` to flag them.
+//!
+//! A phrase is matched within one comment line, so a phrase wrapped across two
+//! lines is not reported.
 //!
 //! ### Configuration
 //!
@@ -109,9 +116,13 @@ const CommentHistory = @This();
 
 const default_phrases = [_][]const u8{
     "split out of",
+    "split from",
     "moved from",
+    "moved here",
     "renamed from",
     "previously",
+    "the fix",
+    "callers are unchanged",
     "it used to",
     "this used to",
     "that used to",
@@ -200,6 +211,7 @@ fn findMatch(self: *const CommentHistory, body: []const u8) ?Match {
     if (self.issue_references) {
         best = earliest(best, findIssueReference(body));
         best = earliest(best, findIssueUrl(body));
+        best = earliest(best, findCommitUrl(body));
     }
     if (self.finding_ids) best = earliest(best, findFindingId(body));
     for (self.phrases) |phrase| {
@@ -327,6 +339,29 @@ fn findUrlNeedle(body: []const u8, needle: []const u8) ?Match {
     return null;
 }
 
+const commit_needle = "/commit/";
+const min_commit_digits = 7;
+const max_commit_digits = 40;
+
+/// A commit URL on any host: `/commit/` and 7 to 40 hex digits ending the URL.
+fn findCommitUrl(body: []const u8) ?Match {
+    var from: usize = 0;
+    while (mem.indexOfPos(u8, body, from, commit_needle)) |at| {
+        from = at + commit_needle.len;
+        var end = from;
+        while (end < body.len and ascii.isHex(body[end])) end += 1;
+        const digits = end - from;
+        if (digits < min_commit_digits or digits > max_commit_digits) continue;
+        if (end < body.len and isWord(body[end])) continue;
+
+        var start = at;
+        while (start > 0 and !isUrlBoundary(body[start - 1])) start -= 1;
+        if (mem.indexOf(u8, body[start..at], "://") == null) continue;
+        return .{ .start = start, .end = end };
+    }
+    return null;
+}
+
 fn isUrlBoundary(c: u8) bool {
     return ascii.isWhitespace(c) or c == '(' or c == '<' or c == '[' or c == '`' or c == '"';
 }
@@ -421,7 +456,8 @@ fn findPhraseFrom(body: []const u8, phrase: []const u8, from: usize) ?Match {
     var at = from;
     while (at + len <= body.len) : (at += 1) {
         if (at > 0 and isWord(body[at - 1])) continue;
-        if (at + len < body.len and isWord(body[at + len])) continue;
+        // A hyphen continues the word: "the fix-up" is not "the fix".
+        if (at + len < body.len and (isWord(body[at + len]) or body[at + len] == '-')) continue;
         if (!ascii.eqlIgnoreCase(body[at .. at + len], phrase)) continue;
         return .{ .start = at, .end = at + len, .kind = .history_phrase };
     }
@@ -488,12 +524,20 @@ test CommentHistory {
         \\// See https://ziglang.org/documentation/master/#Comments and
         \\// https://example.com/issues/123 for the format.
         \\// Docs at https://gitlab.com/group/project/-/merge_requests/123.
+        \\// A commit path that is not a hash: https://example.com/commit/main and
+        \\// a short one: https://example.com/commit/abc12.
         \\pub const x = 0;
         \\
         ,
         // "no longer" and "moved to" describe present state or data movement.
         \\// A claimed row is no longer parked, so the cancel leaves it to its worker.
         \\// Ownership moved to the queue; clear the locals against a double free.
+        \\pub const x = 0;
+        \\
+        ,
+        // Present-tense uses of words in the newer phrases.
+        \\// Every random stream is split off the seed; the fixture keeps the fix-up table.
+        \\// A caller's slice is unchanged by a retry, and the moved headers stay put.
         \\pub const x = 0;
         \\
         ,
@@ -546,6 +590,8 @@ test CommentHistory {
         .{ .source = "// See orchengine-tools#156 for details\n", .count = 1 },
         .{ .source = "// https://github.com/OrchEngine/orchengine/issues/1084\n", .count = 1 },
         .{ .source = "// (https://github.com/OrchEngine/orchengine/pull/12)\n", .count = 1 },
+        .{ .source = "// https://codeberg.org/ziglang/zig/commit/25b282d6debb4729b501b7939b604266bb8d7f37\n", .count = 1 },
+        .{ .source = "// Fixed upstream (https://github.com/o/r/commit/25b282d).\n", .count = 1 },
         // Review finding IDs.
         .{ .source = "// Guard the null case (R7).\n", .count = 1 },
         .{ .source = "// Guard the null case (F3, F4).\n", .count = 1 },
@@ -563,6 +609,10 @@ test CommentHistory {
         .{ .source = "// The pre-existing exemption is preserved.\n", .count = 1 },
         .{ .source = "// A path that used to strand the candidate.\n", .count = 1 },
         .{ .source = "// This used to be a slice.\n", .count = 1 },
+        .{ .source = "/// Split from the handler so the refusal reads as one statement.\npub const x = 0;\n", .count = 1 },
+        .{ .source = "//! The validator's codes, from before the rule moved here.\n", .count = 1 },
+        .{ .source = "// Before the fix, the scanner consumed the sign.\n", .count = 1 },
+        .{ .source = "//! The facade re-exports these, so its callers are unchanged.\n", .count = 1 },
         // One diagnostic per comment line, one per line otherwise.
         .{ .source = "// Moved from a, moved to b, #123 and (R7).\n", .count = 1 },
         .{ .source = "// #123\n// #124\npub const x = 0;\n// previously\n", .count = 3 },
