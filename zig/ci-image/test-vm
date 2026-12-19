@@ -223,6 +223,8 @@ if (found !== "/cache/ci-marker") throw new Error("markers left: " + JSON.string
     outcome=passed exits=0,0
 
 # --- a sender that outruns its reader must not block (qlen 512, bare kernel 10)
+# 40 is well past 10 and well short of the sender's own buffer, which fills at
+# about 70 messages here whatever the queue length is.
 scenario dgram-queue '
 sh(`python3 -I - <<"P"
 import os, socket
@@ -230,7 +232,7 @@ d = "/tmp/dg"; os.makedirs(d, exist_ok=True)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); srv.bind(d + "/s")
 cli = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); cli.connect(d + "/s")
 cli.settimeout(3)                     # nothing reads: a queue of 10 would time out
-for i in range(100): cli.send(b"WATCHDOG=1")
+for i in range(40): cli.send(b"WATCHDOG=1")
 P`);' "$ok_probe" outcome=passed exits=0,0
 
 # --- Zig packages: offline resolution outside /work/src, read-only p/ ---------
