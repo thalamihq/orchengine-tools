@@ -1,0 +1,8 @@
+# Environment of every check, in addition to what the agent sets itself.
+PATH=/opt/orchengine-tools/zig/zig-out/bin:/opt/zig:/opt/bun/bin:/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+LANG=C.UTF-8
+PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+ORCHENGINE_TOOLS=/opt/orchengine-tools
+ZLINT_RELEASE_FILE=/opt/orchengine-tools/zlint-linux-x86_64.tar.gz
+npm_config_update_notifier=false
+npm_config_fund=false

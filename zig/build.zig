@@ -116,6 +116,17 @@ pub fn build(b: *std.Build) void {
     run_health.addPassthruArgs();
     b.step("health-worker", "Run the health status worker").dependOn(&run_health.step);
 
+    const ci_guest_mod = b.createModule(.{
+        .root_source_file = b.path("src/ci_guest.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const ci_guest = b.addExecutable(.{
+        .name = "ci-guest",
+        .root_module = ci_guest_mod,
+    });
+    b.installArtifact(ci_guest);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/unit_tests.zig"),
         .target = target,

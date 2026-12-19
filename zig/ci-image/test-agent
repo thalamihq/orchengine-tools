@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# Exercises the guest agent without a VM, inside a rootless podman container
+# (root in the container maps to the caller, so the agent can switch to `ci`).
+# The container is the built root filesystem image, so what is tested is what
+# the VM will run: its `ci` user, its python3, its lack of setuid files.
+#
+# usage: test-agent <ci-guest binary> <rootfs image tag>
+#
+# What it covers (each needs only a container):
+#   main      process handling, privilege drop (capabilities, ids, no_new_privs),
+#             containment of escapees (setsid and a nested pid namespace),
+#             no setuid files, no sudo, no way to read or trace the agent;
+#   limits    a memory hog, a tmpfs fill and a fork bomb are stopped and the
+#             next check still runs;
+#   dirs      planted symlinks and files in the cache and source tree are
+#             refused with an error naming the path, and nothing they point at
+#             is chowned;
+#   inputs    a lockfile or version file that is a link is refused.
+# What needs the VM (mounts, overlays, ports, sysctls, power-off, the 6 GiB
+# budget) is in test-vm.
+#
+# Memory safety: the script refuses to start when MemAvailable is under 8 GiB or
+# under 1 GiB of swap is free, and every container has a hard limit of 2 GiB of
+# memory (and swap) and 1024 processes, on top of the 512 MiB limit the agent puts
+# on the checks. The hostile memory tests stay far below what a machine with 8 GiB
+# free can spare.
+#
+# CI_AGENT_TEST_CPUS (default 8-11) pins the container and the agent.
+# CI_AGENT_TEST_OLD_AGENT=1 runs only `main` and leaves out the options older
+# agents do not know, to show which of its checks an agent without the
+# hardening fails.
+set -euo pipefail
+
+bin="$(readlink -f "${1:?usage: test-agent <ci-guest binary> <rootfs image tag>}")"
+image="${2:?usage: test-agent <ci-guest binary> <rootfs image tag>}"
+cpus="${CI_AGENT_TEST_CPUS:-8-11}"
+scratch="$(mktemp -d "${CI_AGENT_TEST_SCRATCH:-$HOME/.cache}/ci-agent-test.XXXXXX")"
+# Files created by ci inside the container belong to a subuid.
+trap 'podman unshare rm -rf "$scratch"' EXIT
+
+avail_kib="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+swap_total_kib="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+swap_free_kib="$(awk '/^SwapFree:/ {print $2}' /proc/meminfo)"
+if [ "$avail_kib" -lt $((8 * 1024 * 1024)) ]; then
+    echo "test-agent: refusing to start: MemAvailable is $((avail_kib / 1024)) MiB, need 8192" >&2
+    exit 3
+fi
+if [ "$swap_total_kib" -gt 0 ] && [ "$swap_free_kib" -lt $((1024 * 1024)) ]; then
+    echo "test-agent: refusing to start: only $((swap_free_kib / 1024)) MiB of swap is free, need 1024" >&2
+    exit 3
+fi
+
+failures=0
+fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
+
+# Runs `$1` (bash) in the container as root with the scratch dir at /t and the
+# agent at /usr/local/bin/ci-guest; extra podman options follow.
+in_container() {
+    local script="$1"; shift
+    taskset -c "$cpus" podman run --rm --network none --security-opt label=disable --privileged \
+        --memory 2g --memory-swap 2g --pids-limit 1024 \
+        "$@" -v "$scratch:/t" -v "$bin:/usr/local/bin/ci-guest:ro" "$image" \
+        taskset -c "$cpus" bash -c "$script" bash
+}
+
+# In the container the cgroup root is not the machine's root, so the kernel's
+# "no processes in a cgroup that hands out controllers" rule applies: the
+# wrapper steps aside into its own leaf and gives the agent an empty cgroup
+# to be the root of its tree.
+cgroup_prelude='
+    mkdir /sys/fs/cgroup/wrapper
+    echo $$ > /sys/fs/cgroup/wrapper/cgroup.procs
+    echo "+memory +pids" > /sys/fs/cgroup/cgroup.subtree_control
+    mkdir /sys/fs/cgroup/ci-root
+'
+
+# --------------------------------------------------------------------------
+# main: one job, one agent run.
+
+# No process may be left over from an earlier check; /proc/*/comm is enough.
+no_sleepers='! grep -qx sleep /proc/[0-9]*/comm 2>/dev/null'
+cap_zero="! (grep -E '^Cap(Inh|Prm|Eff|Bnd|Amb):' /proc/self/status | grep -qv '[[:space:]]0000000000000000\$')"
+regain_root='python3 -c "import os,sys
+try:
+    os.setuid(0)
+except PermissionError:
+    sys.exit(0)
+sys.exit(1)" && ! su root -c true </dev/null 2>/dev/null'
+# orchengine's cancel tests kill a process tree and poll kill(pid, 0) for ESRCH.
+# The orphan is reparented to the agent (PID 1) and is a zombie until it reaps it.
+orphan_reaped='pid=$( (sleep 0.2 >/dev/null 2>&1 & echo $!) ); for i in $(seq 500); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 0.01; done; exit 1'
+# A check that leaves a sleeper behind must prove the sleeper is running before
+# it ends, or the checks after it would pass without containment doing anything
+# (for instance when `unshare` is refused on the host).
+wait_for_sleeper='for i in $(seq 100); do grep -qx sleep /proc/[0-9]*/comm 2>/dev/null && exit 0; sleep 0.05; done; echo "the sleeper never started" >&2; exit 1'
+trace_agent='python3 -c "import ctypes,os,sys; r=ctypes.CDLL(None,use_errno=True).ptrace(16,os.getppid(),0,0); sys.exit(0 if r==-1 else 1)"'
+
+mkdir -p "$scratch/work/src/sub" "$scratch/cache"
+python3 -I - "$scratch/job.json" "$no_sleepers" "$cap_zero" "$regain_root" "$trace_agent" "$orphan_reaped" "$wait_for_sleeper" <<'EOF'
+import json, sys
+out, no_sleepers, cap_zero, regain_root, trace_agent, orphan_reaped, wait_for_sleeper = sys.argv[1:]
+checks = [
+    ("ok", 'echo hello-from-ok; test "$(id -u)" = 1000; test "$PWD" = /t/work/src/sub; test "$HOME" = /t/cache/home', "sub"),
+    ("pipefail", "false | true", None),
+    ("unset-variable", 'echo "$ORCHENGINE_CI_NEVER_SET"', None),
+    ("exit3", "echo to-stderr >&2; exit 3", None),
+    ("cannot-read-results", "! cat /t/result.jsonl 2>/dev/null && ! cat /t/log.txt 2>/dev/null", None),
+    ("timeout-with-escapee", "setsid sleep 1000 & sleep 1000", None),
+    ("after-timeout", no_sleepers, None),
+    ("leftover", "(setsid sleep 1000 &); " + wait_for_sleeper, None),
+    ("after-leftover", no_sleepers, None),
+    ("orphan-is-reaped", orphan_reaped, None),
+    ("pidns-escapee", "(setsid unshare -Urpf --mount-proc sleep 1000 >/dev/null 2>&1 &); " + wait_for_sleeper, None),
+    ("after-pidns-escapee", no_sleepers, None),
+    ("no-new-privs", "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status", None),
+    ("capabilities-dropped", cap_zero, None),
+    ("ids-are-ci-only", 'test "$(id -u):$(id -g):$(id -G)" = "1000:1000:1000"', None),
+    ("cannot-regain-root", regain_root, None),
+    ("no-inherited-fds", 'test "$(ls /proc/self/fd | wc -l)" -le 4', None),
+    ("cannot-signal-agent", "! kill -0 $PPID 2>/dev/null", None),
+    ("cannot-read-agent", "! cat /proc/$PPID/environ >/dev/null 2>&1 && ! cat /proc/$PPID/mem >/dev/null 2>&1", None),
+    ("cannot-trace-agent", trace_agent, None),
+    ("no-sudo", "! command -v sudo >/dev/null && ! su root -c true </dev/null 2>/dev/null", None),
+    ("no-setuid-files", 'test -z "$(find / -xdev -type f -perm /6000 2>/dev/null | head -1)"', None),
+]
+job = {"version": 1, "stop_on_failure": False, "checks": []}
+for name, command, cwd in checks:
+    check = {"name": name, "command": command}
+    if name == "timeout-with-escapee":
+        check["timeout_seconds"] = 1
+    if cwd:
+        check["cwd"] = cwd
+    job["checks"].append(check)
+json.dump(job, open(out, "w"))
+EOF
+
+old_agent="${CI_AGENT_TEST_OLD_AGENT:-}"
+agent_cgroup_flags="--cgroup-root /sys/fs/cgroup/ci-root"
+if [ -n "$old_agent" ]; then cgroup_prelude=:; agent_cgroup_flags=; fi
+
+echo "=== main"
+in_container "
+    set -e
+    $cgroup_prelude
+    id ci >/dev/null
+    chown -R ci:ci /t/cache /t/work
+    chmod 0755 /t
+    chown root:root /t/job.json
+    # exec: the agent becomes PID 1 of the container, as it is in the VM, so
+    # orphans are reparented to it. The files it creates are root-only (0600).
+    exec /usr/local/bin/ci-guest --dev --job /t/job.json --work /t/work --cache /t/cache --result /t/result.jsonl --log /t/log.txt $agent_cgroup_flags
+"
+echo "--- log.txt"
+cat "$scratch/log.txt"
+
+# Expected: one end event per check with these exit codes, timed_out only for
+# the escapee check, and done/passed false (exit3 and pipefail fail on purpose).
+python3 -I - "$scratch/result.jsonl" <<'EOF' || failures=$((failures + 1))
+import json, sys
+events = [json.loads(l) for l in open(sys.argv[1])]
+assert events[0]["event"] == "ready", events[0]
+ends = {e["check"]: e for e in events if e["event"] == "end"}
+want = {"ok": 0, "pipefail": 1, "unset-variable": 1, "exit3": 3, "cannot-read-results": 0,
+        "timeout-with-escapee": 137, "after-timeout": 0, "leftover": 0, "after-leftover": 0,
+        "orphan-is-reaped": 0, "pidns-escapee": 0, "after-pidns-escapee": 0, "no-new-privs": 0, "capabilities-dropped": 0,
+        "ids-are-ci-only": 0, "cannot-regain-root": 0, "no-inherited-fds": 0,
+        "cannot-signal-agent": 0, "cannot-read-agent": 0, "cannot-trace-agent": 0,
+        "no-sudo": 0, "no-setuid-files": 0}
+bad = [(n, c, ends.get(n)) for n, c in want.items() if n not in ends or ends[n]["exit_code"] != c]
+for n, c, got in bad:
+    print(f"FAIL: main: {n}: want exit {c}, got {got and got['exit_code']}", file=sys.stderr)
+assert not bad, "main: %d checks differ" % len(bad)
+assert ends["timeout-with-escapee"]["timed_out"] is True
+assert all(not e["timed_out"] for n, e in ends.items() if n != "timeout-with-escapee")
+assert ends["timeout-with-escapee"]["duration_ms"] < 5000, ends["timeout-with-escapee"]
+assert events[-1] == {"event": "done", "passed": False}, events[-1]
+assert [e["event"] for e in events].count("start") == len(want)
+print("main: all assertions passed")
+EOF
+
+if [ -n "$old_agent" ]; then
+    [ "$failures" -eq 0 ] || { echo "test-agent (old agent): the checks above failed" >&2; exit 1; }
+    exit 0
+fi
+
+# --------------------------------------------------------------------------
+# limits: a 1 GiB guest, so the checks' memory limit is 512 MiB.
+
+podman unshare rm -rf "$scratch/work" "$scratch/cache" "$scratch/result.jsonl" "$scratch/log.txt"
+mkdir -p "$scratch/work/src" "$scratch/cache" "$scratch/fill"
+python3 -I - "$scratch/job.json" <<'EOF'
+import json, sys
+hog = 'python3 -c "b = bytearray(1024 * 1024 * 1024); b[::4096] = bytes(len(b[::4096])); print(\'survived\')"'
+fill = "dd if=/dev/zero of=/t/work/src/fill/x bs=1M count=900 2>&1; echo survived"
+bomb = ":(){ :|:& };:; sleep 1000"
+job = {"version": 1, "stop_on_failure": False, "checks": [
+    {"name": "memory-hog", "command": hog},
+    {"name": "after-hog", "command": "echo fine"},
+    {"name": "tmpfs-fill", "command": fill},
+    {"name": "after-fill", "command": "echo fine"},
+    {"name": "fork-bomb", "command": bomb, "timeout_seconds": 3},
+    {"name": "after-bomb", "command": "echo fine"},
+]}
+json.dump(job, open(sys.argv[1], "w"))
+EOF
+echo "=== limits"
+in_container "
+    set -e
+    $cgroup_prelude
+    chown -R ci:ci /t/cache /t/work
+    chmod 0755 /t
+    mkdir -p /t/work/src/fill
+    mount -t tmpfs -o size=2g,mode=0777 tmpfs /t/work/src/fill
+    chown root:root /t/job.json
+    exec /usr/local/bin/ci-guest --dev --job /t/job.json --work /t/work --cache /t/cache --result /t/result.jsonl --log /t/log.txt --cgroup-root /sys/fs/cgroup/ci-root --mem-total-mib 1024
+"
+python3 -I - "$scratch/result.jsonl" "$scratch/log.txt" <<'EOF' || failures=$((failures + 1))
+import json, sys
+events = [json.loads(l) for l in open(sys.argv[1])]
+log = open(sys.argv[2], errors="replace").read()
+ends = {e["check"]: e for e in events if e["event"] == "end"}
+bad = []
+if ends["memory-hog"]["exit_code"] != 137: bad.append(("memory-hog", ends["memory-hog"]))
+if "survived" in log: bad.append(("a memory hog or a tmpfs fill finished", None))
+if ends["tmpfs-fill"]["exit_code"] != 137: bad.append(("tmpfs-fill", ends["tmpfs-fill"]))
+# Stopped by the pid or memory limit (SIGKILL) or by the timeout, never left running or passing.
+if not (ends["fork-bomb"]["timed_out"] or ends["fork-bomb"]["exit_code"] == 137): bad.append(("fork-bomb", ends["fork-bomb"]))
+for name in ("after-hog", "after-fill", "after-bomb"):
+    if ends[name]["exit_code"] != 0: bad.append((name, ends[name]))
+for b in bad: print("FAIL: limits:", b, file=sys.stderr)
+assert not bad
+assert events[-1] == {"event": "done", "passed": False}, events[-1]
+print("limits: all assertions passed")
+EOF
+
+# --------------------------------------------------------------------------
+# dirs: what the agent does as root to the cache and the source tree.
+
+# One case: plant `$2` (bash, run in a fresh /t/d with cache/ and src/ and a
+# root-owned victim) and expect `$3`: ok, or a refusal whose message contains `$4`.
+dirs_case() {
+    local name="$1" plant="$2" want="$3" needle="${4:-}"
+    podman unshare rm -rf "$scratch/d"; mkdir -p "$scratch/d/cache" "$scratch/d/src"
+    in_container "
+        set -e
+        cd /t/d
+        echo secret > victim_file; mkdir victim_dir; echo x > victim_dir/inside
+        chown root:root victim_file victim_dir victim_dir/inside
+        chmod 0600 victim_file; chmod 0700 victim_dir
+        $plant
+        before=\$(stat -c '%u:%g:%a' victim_file victim_dir victim_dir/inside)
+        rc=0
+        /usr/local/bin/ci-guest --dev --dirs-only --cache /t/d/cache --src /t/d/src --result /t/d/result.jsonl --log /t/d/log.txt || rc=\$?
+        after=\$(stat -c '%u:%g:%a' victim_file victim_dir victim_dir/inside)
+        [ \"\$before\" = \"\$after\" ] || { echo 'the victim changed: '\$before' -> '\$after >&2; exit 90; }
+        echo \$rc > /t/d/rc
+    " || { fail "dirs/$name: the container run failed (a victim was chowned, or the setup broke)"; return; }
+    local rc result
+    rc="$(cat "$scratch/d/rc")"; result="$(cat "$scratch/d/result.jsonl")"
+    if [ "$want" = ok ]; then
+        [ "$rc" = 0 ] && [[ "$result" == *'"event":"done"'* ]] || { fail "dirs/$name: expected success, got rc=$rc: $result"; return; }
+        local owners
+        owners="$(podman unshare stat -c '%u' "$scratch/d/cache" "$scratch/d/cache/home" "$scratch/d/src/zig-pkg" "$scratch/d/src/frontend/node_modules" | tr '\n' ' ')"
+        [ "$owners" = "1000 1000 1000 1000 " ] || { fail "dirs/$name: directories not given to ci: $owners"; return; }
+    else
+        [ "$rc" != 0 ] && [[ "$result" == *'"event":"error"'* && "$result" == *"$needle"* ]] \
+            || { fail "dirs/$name: expected an error naming '$needle', got rc=$rc: $result"; return; }
+    fi
+    echo "dirs/$name: ok"
+}
+
+echo "=== dirs"
+dirs_case clean 'true' ok
+dirs_case cache-home-to-file 'ln -s /t/d/victim_file cache/home' refuse 'cache/home'
+dirs_case cache-home-to-dir 'ln -s /t/d/victim_dir cache/home' refuse 'cache/home'
+dirs_case cache-zig-global-dangling 'ln -s /nonexistent cache/zig-global' refuse 'cache/zig-global'
+dirs_case cache-zig-local-file 'echo x > cache/zig-local' refuse 'cache/zig-local'
+dirs_case src-zig-pkg-link 'ln -s /t/d/victim_dir src/zig-pkg' refuse 'src/zig-pkg'
+dirs_case src-frontend-link 'ln -s /t/d/victim_dir src/frontend' refuse 'src/frontend'
+dirs_case src-node-modules-link 'mkdir src/frontend; ln -s /t/d/victim_file src/frontend/node_modules' refuse 'src/frontend/node_modules'
+dirs_case src-node-modules-file 'mkdir src/frontend; echo x > src/frontend/node_modules' refuse 'src/frontend/node_modules'
+
+# --------------------------------------------------------------------------
+# inputs: reading the staleness inputs must not follow links.
+
+inputs_case() {
+    local name="$1" plant="$2" needle="$3"
+    podman unshare rm -rf "$scratch/i"; mkdir -p "$scratch/i/frontend"
+    in_container "
+        set -e
+        cd /t/i
+        echo '{}' > build.zig.zon; echo 0.17.1 > .zig-version; echo 26 > .node-version
+        echo '{\"dependencies\":{}}' > frontend/package.json; echo '{}' > frontend/package-lock.json
+        $plant
+        rc=0
+        /usr/local/bin/ci-guest --record-inputs /t/i frontend/package-lock.json > /t/i/out 2> /t/i/err || rc=\$?
+        echo \$rc > /t/i/rc
+    " || { fail "inputs/$name: the container run failed"; return; }
+    local rc
+    rc="$(cat "$scratch/i/rc")"
+    if [ -z "$needle" ]; then
+        [ "$rc" = 0 ] || { fail "inputs/$name: expected success: $(cat "$scratch/i/err")"; return; }
+    else
+        [ "$rc" != 0 ] && grep -q "$needle" "$scratch/i/err" || { fail "inputs/$name: expected a refusal naming $needle: rc=$rc $(cat "$scratch/i/err")"; return; }
+    fi
+    echo "inputs/$name: ok"
+}
+
+echo "=== inputs"
+inputs_case clean 'true' ''
+inputs_case absent-bun-version 'rm -f .bun-version' ''
+inputs_case lockfile-link 'rm frontend/package-lock.json; ln -s ../build.zig.zon frontend/package-lock.json' 'src/frontend/package-lock.json'
+inputs_case version-file-link 'rm .zig-version; ln -s /etc/hostname .zig-version' 'src/.zig-version'
+inputs_case frontend-link 'rm -rf frontend; ln -s /etc frontend' 'src/frontend'
+
+if [ "$failures" -ne 0 ]; then
+    echo "test-agent: $failures failure(s)" >&2
+    exit 1
+fi
+echo "test-agent: all passed"

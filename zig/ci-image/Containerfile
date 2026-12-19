@@ -1,0 +1,251 @@
+# Builds the CI guest image's root filesystem and boot files. `build` stages the
+# context, runs this file with rootless podman, and turns the results into
+# root.ext4, vmlinuz and initrd.img. See README.md.
+#
+# Context layout (created by `build`):
+#   bin/{ci-guest,orche,zigdepends}  static musl binaries built from this repo
+#   tools/zig/                       this repo's zig/ directory (orche scripts)
+#   orchengine/                      `git archive` of the orchengine commit
+#   initrd/init, rootfs-env          files from this directory
+
+ARG BASE_IMAGE_DIGEST
+FROM docker.io/library/debian@${BASE_IMAGE_DIGEST} AS base
+ARG DEBIAN_SNAPSHOT
+# Every Debian package comes from one dated snapshot. The snapshot's Release
+# files are signed but expire, hence Check-Valid-Until.
+RUN printf '%s\n' \
+        'Types: deb' \
+        "URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}/" \
+        'Suites: trixie trixie-updates' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+        '' \
+        'Types: deb' \
+        "URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}/" \
+        'Suites: trixie-security' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp' \
+        > /etc/apt/sources.list.d/debian.sources \
+    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/90snapshot \
+    && echo 'APT::Install-Recommends "false";' > /etc/apt/apt.conf.d/91norecommends
+
+
+# ---------------------------------------------------------------------------
+# Downloads, each checked against a pinned sha256 before it is unpacked.
+FROM base AS fetch
+ARG ZIG_VERSION
+ARG ZIG_SHA256
+ARG NODE_VERSION
+ARG NODE_SHA256
+ARG BUN_VERSION
+ARG BUN_SHA256
+ARG ZLINT_URL
+ARG ZLINT_SHA256
+RUN apt-get update && apt-get install -y ca-certificates curl xz-utils unzip
+RUN set -eux; \
+    mkdir -p /out/opt /out/opt/orchengine-tools /dl; cd /dl; \
+    curl -fsSLO "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"; \
+    echo "${ZIG_SHA256}  zig-x86_64-linux-${ZIG_VERSION}.tar.xz" | sha256sum -c -; \
+    tar -xJf "zig-x86_64-linux-${ZIG_VERSION}.tar.xz"; \
+    mv "zig-x86_64-linux-${ZIG_VERSION}" /out/opt/zig; \
+    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz"; \
+    echo "${NODE_SHA256}  node-v${NODE_VERSION}-linux-x64.tar.xz" | sha256sum -c -; \
+    tar -xJf "node-v${NODE_VERSION}-linux-x64.tar.xz"; \
+    mv "node-v${NODE_VERSION}-linux-x64" /out/opt/node; \
+    curl -fsSLO "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip"; \
+    echo "${BUN_SHA256}  bun-linux-x64.zip" | sha256sum -c -; \
+    unzip -q bun-linux-x64.zip; \
+    mkdir -p /out/opt/bun/bin; install -m 0755 bun-linux-x64/bun /out/opt/bun/bin/bun; \
+    curl -fsSL -o /out/opt/orchengine-tools/zlint-linux-x86_64.tar.gz "${ZLINT_URL}"; \
+    echo "${ZLINT_SHA256}  /out/opt/orchengine-tools/zlint-linux-x86_64.tar.gz" | sha256sum -c -
+
+
+# ---------------------------------------------------------------------------
+# Offline inputs: the Zig packages and frontend modules orchengine's lockfiles
+# name. `zig build --fetch=all` unpacks the packages into `zig-pkg` of the project
+# and keeps one `<package>.tar.gz` per package in the global cache's `p/`; both
+# are shipped, because a build in another directory (the editor smoke test)
+# resolves its packages from the global cache's tarballs only. `zig build
+# --fetch=all` checks every package against the hash in build.zig.zon; `bun install --frozen-lockfile` and `npm ci` check the integrity
+# hashes in bun.lock and package-lock.json.
+FROM base AS inputs
+ARG LOCKFILE
+RUN apt-get update && apt-get install -y ca-certificates git xz-utils libatomic1 unzip
+COPY --from=fetch /out/opt/zig /opt/zig
+COPY --from=fetch /out/opt/node /opt/node
+COPY --from=fetch /out/opt/bun /opt/bun
+ENV PATH=/opt/zig:/opt/node/bin:/opt/bun/bin:/usr/local/bin:/usr/bin:/bin
+COPY orchengine /src
+COPY bin/ci-guest /usr/local/bin/ci-guest
+RUN set -eux; cd /src; \
+    ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global zig build --fetch=all; \
+    case "${LOCKFILE}" in \
+        frontend/bun.lock) (cd frontend && bun install --frozen-lockfile) ;; \
+        frontend/package-lock.json) npm ci --prefix frontend ;; \
+        *) echo "unknown lockfile ${LOCKFILE}"; exit 1 ;; \
+    esac; \
+    test -f "${LOCKFILE}"; \
+    mkdir -p /out/opt/orchengine; \
+    for dir in zig-pkg/*; do \
+        [ -e "/tmp/zig-global/p/$(basename "$dir").tar.gz" ] \
+            || { echo "package $dir has no tarball in the global cache's p/"; exit 1; }; \
+    done; \
+    mv /tmp/zig-global/p /out/opt/orchengine/zig-global-p; \
+    mv zig-pkg /out/opt/orchengine/zig-pkg; \
+    mv frontend/node_modules /out/opt/orchengine/node_modules; \
+    ci-guest --record-inputs /src "${LOCKFILE}" > /out/opt/orchengine/inputs.json
+
+
+# ---------------------------------------------------------------------------
+FROM base AS rootfs
+ARG PGDG_KEY_SHA256
+ARG PG16_VERSION
+ARG PG19_VERSION
+ARG PG16_CLIENT_VERSION
+ARG PG19_CLIENT_VERSION
+ARG LIBPQ5_VERSION
+ARG PG_COMMON_VERSION
+ARG CHROMIUM_TREE_SHA256
+
+RUN apt-get update && apt-get install -y \
+        bash coreutils findutils grep sed gawk tar gzip xz-utils bzip2 unzip diffutils patch \
+        git ca-certificates make procps psmisc util-linux iproute2 openssl \
+        python3 libdigest-sha-perl libsqlite3-0 libatomic1 libcap2-bin locales tzdata \
+        postgresql-common curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# PostgreSQL 16 and 19 side by side. No cluster is created; checks run initdb.
+# Every package PGDG supplies is pinned by exact version: the two servers, their
+# clients, libpq5 and the three postgresql-common packages. What they depend on beyond
+# that comes from the frozen Debian snapshot, and the step after the install
+# fails unless PGDG supplied exactly this set and nothing else.
+RUN set -eux; \
+    curl -fsSL -o /usr/share/keyrings/pgdg.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc; \
+    echo "${PGDG_KEY_SHA256}  /usr/share/keyrings/pgdg.asc" | sha256sum -c -; \
+    printf '%s\n' 'Types: deb' 'URIs: https://apt.postgresql.org/pub/repos/apt' \
+        'Suites: trixie-pgdg' 'Components: main' 'Signed-By: /usr/share/keyrings/pgdg.asc' \
+        > /etc/apt/sources.list.d/pgdg.sources; \
+    sed -i 's/^#\?create_main_cluster.*/create_main_cluster = false/' /etc/postgresql-common/createcluster.conf; \
+    apt-get update; \
+    apt-get install -y \
+        "postgresql-16=${PG16_VERSION}" "postgresql-client-16=${PG16_CLIENT_VERSION}" \
+        "postgresql-19=${PG19_VERSION}" "postgresql-client-19=${PG19_CLIENT_VERSION}" \
+        "libpq5=${LIBPQ5_VERSION}" \
+        "postgresql-common=${PG_COMMON_VERSION}" "postgresql-client-common=${PG_COMMON_VERSION}" \
+        "postgresql-common-dev=${PG_COMMON_VERSION}"; \
+    apt-get purge -y curl; apt-get autoremove -y; \
+    rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    want="$(printf '%s\n' \
+        "libpq5=${LIBPQ5_VERSION}" \
+        "postgresql-16=${PG16_VERSION}" "postgresql-19=${PG19_VERSION}" \
+        "postgresql-client-16=${PG16_CLIENT_VERSION}" "postgresql-client-19=${PG19_CLIENT_VERSION}" \
+        "postgresql-client-common=${PG_COMMON_VERSION}" "postgresql-common=${PG_COMMON_VERSION}" \
+        "postgresql-common-dev=${PG_COMMON_VERSION}" | LC_ALL=C sort)"; \
+    got="$(dpkg-query -W -f '${Package}=${Version}\n' | grep -E '=.*pgdg' | LC_ALL=C sort)"; \
+    [ "${want}" = "${got}" ] || { printf 'PGDG packages differ from the pins\nwant:\n%s\ngot:\n%s\n' "${want}" "${got}"; exit 1; }
+
+COPY --from=fetch /out/opt/ /opt/
+COPY --from=inputs /out/opt/orchengine /opt/orchengine
+
+# Playwright's own list of system libraries and the browser revision pinned by
+# orchengine's lockfile. The browser download is checked after the fact against
+# a tree hash because Playwright publishes no checksums.
+RUN set -eux; \
+    export PATH=/opt/node/bin:$PATH PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright; \
+    cd /opt/orchengine/node_modules/.bin; \
+    ./playwright install-deps chromium; \
+    ./playwright install chromium; \
+    rm -rf /var/lib/apt/lists/* /root/.cache /root/.npm
+# A separate step so a wrong pin is reported without repeating the download.
+# The hash covers file contents, and also every entry's type, mode and link
+# target, so a swapped symlink or a changed permission changes it. Mtimes do not count.
+RUN set -eux; \
+    actual="$(cd /opt/ms-playwright && { \
+            find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; \
+            find . -printf '%y %m %p -> %l\n' | LC_ALL=C sort; \
+        } | sha256sum | cut -d' ' -f1)"; \
+    echo "chromium tree sha256: ${actual}"; \
+    [ "${CHROMIUM_TREE_SHA256}" = "${actual}" ] \
+        || { echo "chromium tree hash differs from the pin"; exit 1; }
+
+# ThreadSanitizer looks for `llvm-symbolizer` on PATH. Without it a report has no
+# function names, and orchengine's build/tsan.supp, which suppresses by function
+# name, matches nothing: known false positives in SQLite then fail the check.
+# From the frozen Debian snapshot; its library is already here for PostgreSQL.
+RUN set -eux; \
+    apt-get update; apt-get install -y -t trixie llvm-19; \
+    ln -s llvm-symbolizer-19 /usr/bin/llvm-symbolizer; \
+    llvm-symbolizer --version; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY bin/ci-guest /usr/local/bin/ci-guest
+COPY bin/orche bin/zigdepends /opt/orchengine-tools/zig/zig-out/bin/
+COPY tools/zig/zlint-download tools/zig/zlint-release.env /opt/orchengine-tools/zig/
+COPY rootfs-env /etc/orchengine-ci/env
+
+# `ci` is the only user checks run as. Its home is on the cache disk. The offline
+# inputs and the orche tools directory are ci's so overlays and the zlint
+# download can write beside them.
+RUN set -eux; \
+    useradd --uid 1000 --user-group --no-create-home --home-dir /cache/home --shell /bin/bash ci; \
+    chown -R ci:ci /opt/orchengine /opt/orchengine-tools; \
+    mkdir -p /ro /rw /mnt /work /cache /proc /sys /dev /run /tmp; \
+    printf '[safe]\n\tdirectory = *\n' > /etc/gitconfig; \
+    find / -xdev -type f -perm /6000 -exec chmod ug-s {} +; \
+    chmod 1777 /tmp; \
+    sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen; \
+    rm -rf /var/cache/apt /var/log/apt /var/log/dpkg.log /var/log/alternatives.log
+
+
+# ---------------------------------------------------------------------------
+# Kernel and initrd, built from Debian's kernel package. The root filesystem
+# does not contain the kernel; the initrd carries the few modules it needs.
+FROM base AS boot
+RUN apt-get update && apt-get install -y linux-image-amd64 busybox-static kmod cpio xz-utils zstd gzip
+COPY initrd/init /initrd/init
+# `modprobe --show-depends` is called once per module: with several names it
+# treats every name after the first as a parameter of the first and lists only
+# that one. The lists are read from files, not through a pipe, so a modprobe
+# failure stops the build. A module the kernel has built in prints `builtin`.
+# ext4 asks for crc32c at run time, and there is no modprobe in the initrd, so
+# crc32c is loaded up front. The step fails unless the file system modules are
+# really in the initrd.
+RUN set -eux; \
+    kver="$(ls /lib/modules)"; \
+    mkdir -p /initrd/bin /initrd/modules /initrd/proc /initrd/sys /initrd/dev /initrd/ro /initrd/rw /initrd/newroot; \
+    cp /bin/busybox /initrd/bin/busybox; \
+    for applet in sh mount umount insmod cat mkdir switch_root poweroff; do \
+        ln -s busybox "/initrd/bin/$applet"; \
+    done; \
+    chmod 0755 /initrd/init; \
+    n=0; \
+    for module in virtio_blk virtio_pci virtio_console ext4 overlay crc32c; do \
+        modprobe -S "$kver" --show-depends "$module" > "/tmp/deps-$module"; \
+        [ -s "/tmp/deps-$module" ] || { echo "$module: modprobe listed nothing (neither a module nor built in)"; exit 1; }; \
+        while read -r verb path _; do \
+            case "$verb" in \
+                builtin) echo "$module: $path is built in"; continue ;; \
+                insmod) ;; \
+                *) echo "$module: unexpected modprobe output: $verb $path"; exit 1 ;; \
+            esac; \
+            name="$(basename "$path")"; name="${name%%.ko*}"; \
+            ls /initrd/modules | grep -q -- "-${name}.ko\$" && continue; \
+            n=$((n + 1)); \
+            out="/initrd/modules/$(printf '%02d' "$n")-${name}.ko"; \
+            case "$path" in \
+                *.xz) xz -dc "$path" > "$out" ;; \
+                *.zst) zstd -dc "$path" > "$out" ;; \
+                *.gz) gzip -dc "$path" > "$out" ;; \
+                *) cp "$path" "$out" ;; \
+            esac; \
+        done < "/tmp/deps-$module"; \
+    done; \
+    ls /initrd/modules; \
+    for needed in ext4 overlay; do \
+        ls /initrd/modules | grep -q -- "-${needed}.ko\$" || { echo "${needed}.ko is not in the initrd"; exit 1; }; \
+    done; \
+    mkdir -p /out; \
+    cp "/boot/vmlinuz-${kver}" /out/vmlinuz; \
+    (cd /initrd && find . | LC_ALL=C sort | cpio -o -H newc --owner 0:0 --quiet | gzip -9n) > /out/initrd.img; \
+    echo "${kver}" > /out/kernel-version

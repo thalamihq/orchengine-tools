@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# Builds the CI guest image without root.
+#
+#   build [--host-network] <out-dir> <orchengine-checkout>
+#
+# Writes <out-dir>/{root.ext4,vmlinuz,initrd.img,manifest.json}. The orchengine
+# checkout supplies the lockfiles for the offline inputs (its HEAD commit is
+# used, not the working tree). Needs rootless podman, zig, git and e2fsprogs
+# 1.47+ (mke2fs -d reading a tarball). Downloads happen inside the container
+# builds and are checked against pins.env. Scratch space goes under zig/.tmp.
+#
+# The container builds use podman's private network (pasta or slirp4netns), which
+# reaches the internet but not the host's loopback services. --host-network
+# shares the host's network namespace instead; use it only when no private
+# network backend is installed. Dependency code runs during the build
+# (npm lifecycle scripts, build.zig), so the private network is the default.
+#
+# The four files are built in a new directory beside <out-dir> and swapped in
+# with one atomic exchange, under a lock. A reader that opens the directory
+# once sees one set. One that opens the files by path across the exchange can
+# see a mix; the host's image-id check refuses that.
+set -euo pipefail
+
+die() { echo "build: $*" >&2; exit 1; }
+log() { echo "build: $*" >&2; }
+
+net_args=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --host-network) net_args=(--network=host); shift ;;
+        --) shift; break ;;
+        -*) die "unknown option $1" ;;
+        *) break ;;
+    esac
+done
+[ $# -eq 2 ] || die "usage: build [--host-network] <out-dir> <orchengine-checkout>"
+
+# Every tool is checked first: a missing one must not surface after an hour of building.
+for tool in podman zig git mke2fs e2fsck resize2fs dumpe2fs debugfs tar sha256sum install truncate \
+    nice awk sed head tr cut sort mktemp flock date readlink dirname basename mv rm cp grep; do
+    command -v "$tool" >/dev/null || die "$tool is required"
+done
+mv --help 2>&1 | grep -q -- '--exchange' || die "mv --exchange (coreutils 9.5+) is required"
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+zig_dir="$(dirname "$here")"
+out_arg="$1"
+mkdir -p "$(dirname "$out_arg")"
+out="$(cd "$(dirname "$out_arg")" && pwd)/$(basename "$out_arg")"
+orch="$(cd "$2" && pwd)"
+out_parent="$(dirname "$out")"
+out_name="$(basename "$out")"
+
+# One build per output directory at a time.
+exec 9>"$out_parent/.$out_name.lock"
+flock -n 9 || die "another build of $out is running"
+
+# shellcheck source=/dev/null
+. "$here/pins.env"
+started="$(date +%s)"
+
+scratch_parent="$zig_dir/.tmp/ci-image"
+mkdir -p "$scratch_parent"
+scratch="$(mktemp -d "$scratch_parent/run.XXXXXX")"
+run_id="$(basename "$scratch")"
+rootfs_tag="localhost/orchengine-ci-rootfs:$run_id"
+boot_tag="localhost/orchengine-ci-boot:$run_id"
+rootfs_ctr=""
+boot_ctr=""
+new_dir=""
+cleanup() {
+    [ -z "$rootfs_ctr" ] || podman rm -f "$rootfs_ctr" >/dev/null 2>&1 || true
+    [ -z "$boot_ctr" ] || podman rm -f "$boot_ctr" >/dev/null 2>&1 || true
+    podman rmi "$rootfs_tag" "$boot_tag" >/dev/null 2>&1 || true
+    [ -z "$new_dir" ] || rm -rf "$new_dir"
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+# The image must agree with the checkout it will run jobs from.
+want_zig="$(tr -d '[:space:]' <"$orch/.zig-version")"
+[ "$want_zig" = "$ZIG_VERSION" ] || die "pins.env has zig $ZIG_VERSION, orchengine wants $want_zig"
+want_node="$(tr -d '[:space:]' <"$orch/.node-version")"
+case "$NODE_VERSION" in
+    "$want_node".*) ;;
+    *) die "pins.env has node $NODE_VERSION, orchengine wants major $want_node" ;;
+esac
+# These three files come from the checkout being built, which may be hostile.
+# Bash evaluates a variable name such as BUN_SHA256_x[$(cmd)] and runs the
+# command, so the Bun version is checked before it forms one. Zig and Node are
+# only compared as plain strings, but a bad file should fail with a clear message.
+version_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+[[ "$want_zig" =~ $version_re ]] || die "orchengine .zig-version is not a x.y.z version"
+[[ "$want_node" =~ ^[0-9]+$ ]] || die "orchengine .node-version is not a major version number"
+if [ -f "$orch/.bun-version" ]; then
+    BUN_VERSION="$(tr -d '[:space:]' <"$orch/.bun-version")"
+    [[ "$BUN_VERSION" =~ $version_re ]] || die "orchengine .bun-version is not a x.y.z version"
+else
+    BUN_VERSION="$BUN_DEFAULT_VERSION"
+fi
+pin="BUN_SHA256_${BUN_VERSION//./_}"
+BUN_SHA256="${!pin:-}"
+[ -n "$BUN_SHA256" ] || die "pins.env has no $pin for bun $BUN_VERSION"
+# Bun's lockfile wins when the source has one; otherwise npm's.
+if [ -f "$orch/frontend/bun.lock" ]; then LOCKFILE=frontend/bun.lock; else LOCKFILE=frontend/package-lock.json; fi
+log "bun $BUN_VERSION, frontend lockfile $LOCKFILE"
+[ "$(zig version)" = "$ZIG_VERSION" ] || die "host zig is $(zig version), need $ZIG_VERSION"
+
+ctx="$scratch/context"
+mkdir -p "$ctx/bin" "$ctx/tools/zig" "$ctx/orchengine" "$ctx/initrd" "$scratch/stage"
+
+git -C "$orch" archive HEAD | tar -x -C "$ctx/orchengine"
+orch_commit="$(git -C "$orch" rev-parse HEAD)"
+
+# The lint tools are the ones the tested commit's CI builds: the orchengine-tools
+# commit named by ORCHENGINE_TOOLS_REF in its ci.yml, not this branch. That
+# commit's build.zig runs on this machine, so it must be one that was merged:
+# an ancestor of origin/main, never an arbitrary ref someone made available.
+tools_ref="$(sed -n 's/^ *ORCHENGINE_TOOLS_REF: *\([0-9a-f]\{40\}\) *$/\1/p' \
+    "$ctx/orchengine/.github/workflows/ci.yml" | head -n 1)"
+[ -n "$tools_ref" ] || die "no ORCHENGINE_TOOLS_REF in $orch's .github/workflows/ci.yml"
+repo_root="$(git -C "$zig_dir" rev-parse --show-toplevel)"
+git -C "$repo_root" cat-file -e "$tools_ref^{commit}" 2>/dev/null \
+    || die "tools ref $tools_ref is not in this repository; fetch it first"
+git -C "$repo_root" rev-parse --verify -q origin/main >/dev/null \
+    || die "no origin/main in this repository to check the tools ref against"
+git -C "$repo_root" merge-base --is-ancestor "$tools_ref" origin/main \
+    || die "tools ref $tools_ref is not an ancestor of origin/main; refusing to build it"
+agent_commit="$(git -C "$repo_root" rev-parse HEAD)"
+if [ -n "$(git -C "$repo_root" status --porcelain -- zig)" ]; then agent_commit="$agent_commit-dirty"; fi
+
+log "building the guest agent from this branch (static, musl)"
+(cd "$zig_dir" && nice -n 10 zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe --prefix "$scratch/prefix")
+install -m 0755 "$scratch/prefix/bin/ci-guest" "$ctx/bin/ci-guest"
+
+log "building orche and zigdepends from orchengine-tools $tools_ref (static, musl)"
+mkdir -p "$scratch/tools-src"
+git -C "$repo_root" archive "$tools_ref" zig | tar -x -C "$scratch/tools-src"
+(cd "$scratch/tools-src/zig" && nice -n 10 zig build -Dtarget=x86_64-linux-musl -Dcpu=baseline -Doptimize=ReleaseSafe)
+for bin in orche zigdepends; do
+    install -m 0755 "$scratch/tools-src/zig/zig-out/bin/$bin" "$ctx/bin/$bin"
+done
+install -m 0755 "$scratch/tools-src/zig/zlint-download" "$ctx/tools/zig/zlint-download"
+install -m 0644 "$scratch/tools-src/zig/zlint-release.env" "$ctx/tools/zig/zlint-release.env"
+# The pinned zlint release is the one that ref names.
+# shellcheck source=/dev/null
+. "$ctx/tools/zig/zlint-release.env"
+install -m 0755 "$here/initrd/init" "$ctx/initrd/init"
+install -m 0644 "$here/rootfs-env" "$ctx/rootfs-env"
+install -m 0644 "$here/Containerfile" "$ctx/Containerfile"
+zlint_url="https://github.com/$ZLINT_RELEASE_REPO/releases/download/$ZLINT_RELEASE_TAG/$ZLINT_RELEASE_ASSET"
+args=(
+    --build-arg "BASE_IMAGE_DIGEST=$BASE_IMAGE_DIGEST"
+    --build-arg "DEBIAN_SNAPSHOT=$DEBIAN_SNAPSHOT"
+    --build-arg "ZIG_VERSION=$ZIG_VERSION" --build-arg "ZIG_SHA256=$ZIG_SHA256"
+    --build-arg "NODE_VERSION=$NODE_VERSION" --build-arg "NODE_SHA256=$NODE_SHA256"
+    --build-arg "BUN_VERSION=$BUN_VERSION" --build-arg "BUN_SHA256=$BUN_SHA256"
+    --build-arg "LOCKFILE=$LOCKFILE"
+    --build-arg "ZLINT_URL=$zlint_url" --build-arg "ZLINT_SHA256=$ZLINT_RELEASE_SHA256"
+    --build-arg "PGDG_KEY_SHA256=$PGDG_KEY_SHA256"
+    --build-arg "PG16_VERSION=$PG16_VERSION" --build-arg "PG19_VERSION=$PG19_VERSION"
+    --build-arg "PG16_CLIENT_VERSION=$PG16_CLIENT_VERSION" --build-arg "PG19_CLIENT_VERSION=$PG19_CLIENT_VERSION"
+    --build-arg "LIBPQ5_VERSION=$LIBPQ5_VERSION" --build-arg "PG_COMMON_VERSION=$PG_COMMON_VERSION"
+    --build-arg "CHROMIUM_TREE_SHA256=$CHROMIUM_TREE_SHA256"
+)
+
+log "building the root filesystem container (downloads, apt, npm ci)"
+podman build "${net_args[@]}" --target rootfs "${args[@]}" -t "$rootfs_tag" "$ctx"
+log "building the kernel and initrd container"
+podman build "${net_args[@]}" --target boot "${args[@]}" -t "$boot_tag" "$ctx"
+
+rootfs_ctr="$(podman create "$rootfs_tag")"
+boot_ctr="$(podman create "$boot_tag")"
+
+log "exporting the root filesystem"
+tarball="$scratch/root.tar"
+podman export "$rootfs_ctr" >"$tarball"
+# What `digest` covers: the exported root filesystem tarball, byte for byte.
+# The few files added below are not part of it (the image id is the digest).
+digest="sha256:$(sha256sum "$tarball" | cut -d' ' -f1)"
+
+# Files the exported tree lacks or holds empty, because podman bind-mounts
+# /etc/hosts, /etc/hostname and /etc/resolv.conf into every container and a RUN
+# step cannot persist them. Localhost lookups and tests that read /etc/hosts
+# need them. The guest has no network, so resolv.conf stays empty. Any entry
+# the export did contain is removed first, so the added file is the only one.
+stage="$scratch/stage"
+mkdir -p "$stage/etc/orchengine-ci"
+printf '127.0.0.1\tlocalhost\n127.0.1.1\torchengine-ci\n::1\t\tlocalhost ip6-localhost ip6-loopback\n' >"$stage/etc/hosts"
+printf 'orchengine-ci\n' >"$stage/etc/hostname"
+: >"$stage/etc/resolv.conf"
+# The guest reports this id in its ready event.
+printf '%s\n' "$digest" >"$stage/etc/orchengine-ci/image-id"
+stale_members="$(tar -tf "$tarball" | grep -E '^(\./)?etc/(hosts|hostname|resolv\.conf|orchengine-ci/image-id)$' || true)"
+if [ -n "$stale_members" ]; then
+    printf '%s\n' "$stale_members" | tar --delete -f "$tarball" -T -
+fi
+tar -rf "$tarball" -C "$stage" --owner=0 --group=0 \
+    etc/hosts etc/hostname etc/resolv.conf etc/orchengine-ci/image-id
+
+log "making root.ext4"
+payload="$(podman image inspect -f '{{.Size}}' "$rootfs_tag")"
+size_mib=$(( payload * 12 / 10 / 1048576 + 256 ))
+ext4="$scratch/root.ext4"
+truncate -s "${size_mib}M" "$ext4"
+# Read-only at run time, so no journal; many small files, so many inodes.
+mke2fs -q -F -t ext4 -m 0 -i 8192 -O ^has_journal -L root -d "$tarball" "$ext4"
+e2fsck -fn "$ext4" >/dev/null
+resize2fs -M "$ext4" >/dev/null 2>&1
+e2fsck -fn "$ext4" >/dev/null
+blocks="$(dumpe2fs -h "$ext4" 2>/dev/null | awk '/^Block count:/ {print $3}')"
+bsize="$(dumpe2fs -h "$ext4" 2>/dev/null | awk '/^Block size:/ {print $3}')"
+truncate -s "$((blocks * bsize))" "$ext4"
+rm -f "$tarball"
+
+# The result must hold what the guest and its tests rely on.
+for file in /etc/hosts /etc/hostname /etc/orchengine-ci/image-id; do
+    content="$(debugfs -R "cat $file" "$ext4" 2>/dev/null || true)"
+    [ -n "$content" ] || die "$file is missing or empty in root.ext4"
+done
+debugfs -R 'cat /etc/hosts' "$ext4" 2>/dev/null | grep -q '^127\.0\.0\.1[[:space:]].*localhost' \
+    || die "/etc/hosts in root.ext4 does not name localhost"
+
+log "extracting kernel and initrd"
+podman cp "$boot_ctr:/out/vmlinuz" "$scratch/vmlinuz"
+podman cp "$boot_ctr:/out/initrd.img" "$scratch/initrd.img"
+kernel="$(podman cp "$boot_ctr:/out/kernel-version" - | tar -xO)"
+kernel="$(printf '%s' "$kernel" | tr -d '[:space:]')"
+
+chromium="$(podman run --rm "$rootfs_tag" python3 -I -c "
+import json
+d = json.load(open('/opt/orchengine/node_modules/playwright-core/browsers.json'))
+print(next(b['browserVersion'] for b in d['browsers'] if b['name'] == 'chromium'))")"
+chromium="$(printf '%s' "$chromium" | tr -d '[:space:]')"
+
+# Every value is checked against a plain character set instead of being
+# JSON-escaped: none of them has a reason to hold anything else.
+vmlinuz_sha256="$(sha256sum "$scratch/vmlinuz" | cut -d' ' -f1)"
+initrd_sha256="$(sha256sum "$scratch/initrd.img" | cut -d' ' -f1)"
+for field in digest ZIG_VERSION BUN_VERSION chromium kernel NODE_VERSION orch_commit tools_ref agent_commit vmlinuz_sha256 initrd_sha256; do
+    case "${!field}" in
+        '' | *[!A-Za-z0-9._+:~-]*) die "manifest value $field is unexpected: '${!field}'" ;;
+    esac
+done
+# `digest` is the image id and covers the root filesystem only. The kernel and
+# initrd are covered by the two extra hashes, which the host ignores.
+printf '{"version":1,"digest":"%s","zig":"%s","bun":"%s","chromium":"%s","postgres":["16","19"],"kernel":"%s","node":"%s","orchengine_commit":"%s","tools_ref":"%s","agent_commit":"%s","vmlinuz_sha256":"%s","initrd_sha256":"%s"}\n' \
+    "$digest" "$ZIG_VERSION" "$BUN_VERSION" "$chromium" "$kernel" "$NODE_VERSION" \
+    "$orch_commit" "$tools_ref" "$agent_commit" "$vmlinuz_sha256" "$initrd_sha256" >"$scratch/manifest.json"
+
+# Assemble the set in a sibling directory and swap it in atomically.
+new_dir="$(mktemp -d "$out_parent/.$out_name.new.XXXXXX")"
+for f in root.ext4 vmlinuz initrd.img manifest.json; do
+    mv "$scratch/$f" "$new_dir/$f"
+done
+chmod 0755 "$new_dir"
+if [ -d "$out" ]; then
+    # -T: without it mv would exchange with an entry inside $out.
+    mv --exchange -T "$new_dir" "$out"
+    # $new_dir now names the previous set; the cleanup trap removes it.
+else
+    mv "$new_dir" "$out"
+    new_dir=""
+fi
+
+# The run's own tag goes away with it; this one is for test-agent.
+podman tag "$rootfs_tag" localhost/orchengine-ci-rootfs:latest
+
+log "done in $(( $(date +%s) - started )) s: $out"
+ls -lhs "$out" >&2

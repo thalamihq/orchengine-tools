@@ -4,6 +4,9 @@ const mem = std.mem;
 test {
     _ = @import("analyze.zig");
     _ = @import("check.zig");
+    _ = @import("ci_guest.zig");
+    _ = @import("ci_guest_cgroup.zig");
+    _ = @import("ci_guest_fs.zig");
     _ = @import("config.zig");
     _ = @import("diff.zig");
     _ = @import("extract.zig");

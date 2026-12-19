@@ -1,0 +1,50 @@
+#!/bin/busybox sh
+# Boots the CI guest: loads the storage drivers, finds the disk whose serial is
+# "root", mounts it read-only under a tmpfs overlay so / is writable but
+# nothing persists, then hands over to the guest agent as PID 1.
+#
+# The virtio drivers probe their devices before insmod returns, so every disk
+# and port already exists once the modules are loaded; there is nothing to wait for.
+
+fail() {
+    echo "initrd: $*" >&2
+    exec /bin/busybox poweroff -f
+}
+
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+
+for module in /modules/*.ko; do
+    insmod "$module" || fail "cannot load $module"
+done
+
+root=
+for disk in /sys/block/vd*; do
+    [ -e "$disk/serial" ] || continue
+    [ "$(cat "$disk/serial")" = root ] && root="/dev/${disk##*/}"
+done
+[ -n "$root" ] || fail "no virtio disk with serial root"
+
+mkdir -p /ro /rw /newroot
+mount -t ext4 -o ro,noload "$root" /ro || fail "cannot mount $root"
+# The root's writable layer lives in RAM; a bound keeps a runaway write from
+# taking the memory the agent reserves for itself (see ci_guest_cgroup.zig).
+# Mode 0700: the upper layer holds directories that overlayfs copied up from
+# ci-owned lower ones, and a check must not reach them except through the
+# overlay (writing to an upper layer while it is mounted is undefined).
+mount -t tmpfs -o size=1g,mode=0700 tmpfs /rw || fail "cannot mount tmpfs"
+mkdir /rw/upper /rw/work
+mount -t overlay -o nosuid,lowerdir=/ro,upperdir=/rw/upper,workdir=/rw/work overlay /newroot ||
+    fail "cannot mount the root overlay"
+
+# The overlay keeps using these, so move them into the new root instead of unmounting.
+mkdir -p /newroot/ro /newroot/rw /newroot/proc /newroot/sys /newroot/dev
+mount --move /ro /newroot/ro
+mount --move /rw /newroot/rw
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+mount --move /dev /newroot/dev
+
+exec switch_root /newroot /usr/local/bin/ci-guest

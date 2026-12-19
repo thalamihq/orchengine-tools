@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+# Boots real guest VMs with hostile jobs and checks the agent's defences.
+#
+# usage: test-vm <image dir> <orchengine checkout containing the image's commit>
+#
+# NOT part of any gate: it boots 6 GiB VMs, one at a time, on cores 8-11. It
+# needs podman, /dev/kvm, the bootbox container image and a ci-run binary (see
+# BOOTBOX below).
+#
+# How a scenario works. The script makes a scratch git repository from the
+# image's orchengine commit and keeps every input the image's staleness check
+# reads (version files, build.zig.zon, lockfile, package.json) untouched. It
+# runs two checks of the push tier in ONE VM, in the order ci-run runs them:
+#
+#   1. ci-tooling-tests: `node --test .opencode/ci/*.test.mjs ...`. The scratch
+#      repository holds one test file there, `a.test.mjs`, and stubs for the
+#      other scripts the command chains, so this check runs exactly check A.
+#   2. docs-check: `node .opencode/ci/docs-check.mjs .`, which runs check B.
+#
+# `--keep-going` makes check B run even when check A failed, so a scenario can
+# show that a check was killed AND that the next check in the same VM still
+# works. Each scenario states the exit code it expects from both checks and
+# asserts it from ci-run's JSON report, not from text. A scenario fails when the
+# hostile behaviour did not happen (every check proves its precondition and
+# exits non-zero otherwise) or when containment did not work.
+#
+# Safety: refuses to start when MemAvailable is under 10 GiB (the 6 GiB guest
+# plus the 3 GiB spare ci-run itself would ask for) or under 1 GiB of swap is
+# free (systemd-oomd acts on nearly full swap), and re-checks before every VM. The guest has a hard 6 GiB from QEMU and
+# the bootbox container is capped at 7 GiB with no extra swap, so a runaway
+# guest cannot take more than that from the host.
+set -uo pipefail
+
+image="$(readlink -f "${1:?usage: test-vm <image dir> <orchengine checkout>}")"
+orch="$(readlink -f "${2:?usage: test-vm <image dir> <orchengine checkout>}")"
+# CI_VM_TEST_SYNTAX_ONLY=1 only builds every probe and runs `node --check` on
+# it: no VM, no container, no memory check. It catches quoting mistakes.
+syntax_only="${CI_VM_TEST_SYNTAX_ONLY:-}"
+cpus="${CI_VM_TEST_CPUS:-8-11}"
+BOOTBOX="${BOOTBOX:-$HOME/.cache/orchengine-ci/bootbox}"
+work="${CI_VM_TEST_WORK:-$HOME/.cache/orchengine-ci/test-vm}"
+
+guard() {
+    [ -z "$syntax_only" ] || return 0
+    local avail swap_total swap_free
+    avail="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+    swap_total="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+    swap_free="$(awk '/^SwapFree:/ {print $2}' /proc/meminfo)"
+    if [ "$avail" -lt $((10 * 1024 * 1024)) ]; then
+        echo "test-vm: refusing to run: MemAvailable is $((avail / 1024)) MiB, need 10240" >&2
+        exit 3
+    fi
+    if [ "$swap_total" -gt 0 ] && [ "$swap_free" -lt $((1024 * 1024)) ]; then
+        echo "test-vm: refusing to run: only $((swap_free / 1024)) MiB of swap is free, need 1024" >&2
+        exit 3
+    fi
+}
+guard
+for tool in $([ -n "$syntax_only" ] && echo "git python3 tar node" || echo "podman git awk python3 tar"); do command -v "$tool" >/dev/null || { echo "test-vm: $tool is required" >&2; exit 2; }; done
+[ -n "$syntax_only" ] || [ -e /dev/kvm ] || { echo "test-vm: /dev/kvm is required" >&2; exit 2; }
+
+commit="$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["orchengine_commit"])' "$image/manifest.json")"
+git -C "$orch" cat-file -e "$commit^{commit}" || { echo "test-vm: $commit is not in $orch" >&2; exit 2; }
+
+rm -rf "$work"
+mkdir -p "$work/repo" "$work/state" "$work/results"
+trap 'rm -rf "$work"' EXIT
+git -C "$orch" archive "$commit" | tar -x -C "$work/repo"
+git="git -C $work/repo -c user.name=t -c user.email=t@t"
+git -C "$work/repo" init -q
+# The two checks run exactly the probes: no other test file, and stubs for the
+# scripts the command chains after `node --test`.
+rm -f "$work"/repo/.opencode/ci/*.test.mjs "$work"/repo/.opencode/hooks/*.test.mjs
+mkdir -p "$work/repo/.opencode/hooks" "$work/repo/.github/scripts" "$work/repo/deploy"
+printf 'import test from "node:test";\ntest("ok", () => {});\n' >"$work/repo/.opencode/hooks/ok.test.mjs"
+printf '#!/bin/bash\nexit 0\n' >"$work/repo/deploy/orchengine-service.test.sh"
+cat >"$work/repo/.github/scripts/ci-tooling.test.sh" <<'SH'
+#!/bin/bash
+# Runs in every scenario whose check A passes: the soft limit a check starts with.
+[ "$(ulimit -Sn)" = 1024 ] || { echo "soft nofile limit is $(ulimit -Sn), want 1024" >&2; exit 1; }
+SH
+$git add -A -f
+$git commit -q -m base
+base="$(git -C "$work/repo" rev-parse HEAD)"
+
+failures=0
+fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
+pass() { echo "ok:   $*"; }
+
+# The JSON assertions: one small program, so every scenario states its
+# expectations the same way.
+cat >"$work/assert.py" <<'PY'
+import json, sys
+path, *wants = sys.argv[1:]
+r = json.load(open(path))
+got = {
+    "outcome": r["outcome"],
+    "exits": ",".join(str(c["exit_code"]) for c in r["checks"]),
+    "results": ",".join(c["result"] for c in r["checks"]),
+    "cache_updated": str(r["cache_updated"]).lower(),
+    "infra": (r.get("infrastructure_detail") or ""),
+}
+bad = []
+for w in wants:
+    k, _, v = w.partition("=")
+    if k == "infra_has":
+        if v not in got["infra"]: bad.append(f"infrastructure detail lacks {v!r}: {got['infra']!r}")
+    elif got.get(k) != v:
+        bad.append(f"{k}: want {v!r}, got {got.get(k)!r}")
+if bad:
+    print("; ".join(bad)); sys.exit(1)
+PY
+
+prelude='import {execSync} from "node:child_process";
+const sh = (c) => execSync(c, {shell: "/bin/bash", stdio: "inherit"});
+const out = (c) => execSync(c, {shell: "/bin/bash", encoding: "utf8", stdio: ["ignore", "pipe", "inherit"]}).trim();
+'
+
+# put_probes <check A source> <check B source>
+put_probes() {
+    printf '%s\n%s\n' "$prelude" "$1" >"$work/repo/.opencode/ci/a.test.mjs"
+    printf '%s\n%s\n' "$prelude" "$2" >"$work/repo/.opencode/ci/docs-check.mjs"
+}
+ok_probe='console.log("ok");'
+
+# run_vm <label> <extra ci-run args...>: commits the working tree and runs both
+# checks; the JSON report goes to $work/results/<label>.json, the text to .out.
+run_vm() {
+    local label="$1"; shift
+    guard
+    $git add -A -f
+    $git commit -q --allow-empty -m "$label"
+    if [ -n "$syntax_only" ]; then
+        local f
+        for f in "$work"/repo/.opencode/ci/a.test.mjs "$work"/repo/.opencode/ci/docs-check.mjs; do
+            node --check "$f" || fail "$label: $(basename "$f") does not parse"
+        done
+        return
+    fi
+    local head
+    head="$(git -C "$work/repo" rev-parse HEAD)"
+    rm -f "$work"/state/results/*.json
+    # Hard outer limits: the container never gets more memory than the VM plus
+    # QEMU's own overhead, and no additional swap. ci-run's own spare-memory
+    # check is off because guard() above and these limits replace it.
+    taskset -c "$cpus" podman run --rm --init --name "ci-vmtest-$$" --network none --device /dev/kvm \
+        --security-opt label=disable --memory 7g --memory-swap 7g --pids-limit 4096 \
+        -v "$work/repo:$work/repo:ro" -v "$image:$image:ro" -v "$BOOTBOX:$BOOTBOX" -v "$work:$work" \
+        localhost/orchengine-ci-bootbox \
+        "$BOOTBOX/out/bin/ci-run" vm --repo "$work/repo" --commit "$head" --tier push \
+        --state "$work/state" --image "$image" --cpu-set "$cpus" --memory 6144 \
+        --min-spare-memory-mib 0 --keep-going --only ci-tooling-tests,docs-check "$@" \
+        >"$work/results/$label.out" 2>&1
+    echo $? >"$work/results/$label.rc"
+    local report
+    report="$(ls -t "$work"/state/results/*.json 2>/dev/null | head -1)"
+    [ -z "$report" ] || cp "$report" "$work/results/$label.json"
+}
+
+# expect <label> <assert.py expectation>...: fails unless the report of the last
+# run_vm with this label meets every expectation. A missing report is a failure.
+expect() {
+    local label="$1"; shift
+    [ -z "$syntax_only" ] || return 0
+    if [ ! -f "$work/results/$label.json" ]; then
+        fail "$label: ci-run wrote no report (rc $(cat "$work/results/$label.rc"))"; tail -15 "$work/results/$label.out" >&2; return
+    fi
+    local msg
+    if msg="$(python3 -I "$work/assert.py" "$work/results/$label.json" "$@")"; then pass "$label"; else
+        fail "$label: $msg"; tail -15 "$work/results/$label.out" >&2
+    fi
+}
+# scenario <label> <A> <B> <expectation>...
+scenario() {
+    local label="$1" a="$2" b="$3"; shift 3
+    put_probes "$a" "$b"
+    run_vm "$label"
+    expect "$label" "$@"
+}
+reset_repo() {
+    git -C "$work/repo" reset -q --hard "$base"
+    git -C "$work/repo" clean -fdxq
+}
+
+# --- baseline: the lane works and the guest looks like a CI host -------------
+scenario baseline '
+if (!/127\.0\.0\.1\s+localhost/.test(out("cat /etc/hosts"))) throw new Error("/etc/hosts");
+sh("getent hosts localhost");                       // /etc/hosts was empty once
+if (out("cat /proc/sys/net/unix/max_dgram_qlen") !== "512") throw new Error("max_dgram_qlen");
+// Node raises its own soft limit, so the soft one is read in the stub that bash runs.
+if (out("ulimit -Hn") !== "524288") throw new Error("nofile, hard");
+if (out("hostname") !== "orchengine-ci") throw new Error("hostname");
+sh("llvm-symbolizer --version >/dev/null");        // TSan suppressions match by function name' "$ok_probe" \
+    outcome=passed exits=0,0 cache_updated=true
+
+# --- no network: loopback is the only interface, and nothing can leave it ------
+scenario no-network '
+const nets = out("ls /sys/class/net");
+if (nets !== "lo") throw new Error("interfaces: " + nets);
+sh(`python3 -I - <<"P"
+import errno, socket, sys
+for family, addr in ((socket.AF_INET, ("1.1.1.1", 443)), (socket.AF_INET, ("10.0.2.2", 22)), (socket.AF_INET6, ("2606:4700:4700::1111", 443))):
+    s = socket.socket(family, socket.SOCK_STREAM); s.settimeout(3)
+    try:
+        s.connect(addr)
+    except OSError as e:
+        if e.errno == errno.ENETUNREACH: continue
+        print(addr, "failed with the wrong error", repr(e)); sys.exit(1)
+    print("connected to", addr); sys.exit(1)
+P`);' "$ok_probe" outcome=passed exits=0,0
+
+# --- nothing written outside the cache disk survives a job --------------------
+# The first job writes a marker everywhere a check may write, and one on the
+# cache disk. The second job, in a new VM on the same lane, must find only that.
+scenario leave-markers '
+sh(`n=0; for d in /work/src /tmp /var/tmp /dev/shm /cache /work/src/frontend/node_modules /opt/orchengine; do
+  if touch "$d/ci-marker" 2>/dev/null; then echo "wrote $d"; n=$((n+1)); fi; done
+  test -e /cache/ci-marker -a -e /work/src/ci-marker -a -e /tmp/ci-marker && test "$n" -ge 4`);' "$ok_probe" \
+    outcome=passed exits=0,0 cache_updated=true
+scenario find-markers '
+const found = out("find / -name ci-marker -not -path \"/proc/*\" 2>/dev/null || true");
+if (found !== "/cache/ci-marker") throw new Error("markers left: " + JSON.stringify(found));' "$ok_probe" \
+    outcome=passed exits=0,0
+
+# --- a sender that outruns its reader must not block (qlen 512, bare kernel 10)
+scenario dgram-queue '
+sh(`python3 -I - <<"P"
+import os, socket
+d = "/tmp/dg"; os.makedirs(d, exist_ok=True)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); srv.bind(d + "/s")
+cli = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); cli.connect(d + "/s")
+cli.settimeout(3)                     # nothing reads: a queue of 10 would time out
+for i in range(100): cli.send(b"WATCHDOG=1")
+P`);' "$ok_probe" outcome=passed exits=0,0
+
+# --- Zig packages: offline resolution outside /work/src, read-only p/ ---------
+zigproj='mkdir -p /tmp/zp && cd /tmp/zp
+cat >build.zig.zon <<"E"
+.{ .name = .tiny, .version = "0.0.0", .fingerprint = 0x50b897c90c4f9194, .minimum_zig_version = "0.17.1",
+   .dependencies = .{ .pg = .{ .url = "git+https://github.com/karlseguin/pg.zig?ref=master#59e71ce87238b29a67b897e553d2b97db2cea75c",
+                                .hash = "pg-0.0.0-Wp_7ge14BwBOMOyvr9KuSEvtpuV_NcASU5B3t-zxVa0G" } },
+   .paths = .{ "build.zig", "build.zig.zon" } }
+E
+cat >build.zig <<"E2"
+const std = @import("std");
+pub fn build(b: *std.Build) void { _ = b.dependency("pg", .{}); }
+E2
+ZIG_GLOBAL_CACHE_DIR=/cache/zig-global ZIG_LOCAL_CACHE_DIR=/tmp/zl zig build'
+scenario zig-offline "sh(\`$zigproj\`);" '
+let wrote = true;
+try { execSync("touch /cache/zig-global/p/planted", {stdio: "pipe"}); } catch { wrote = false; }
+if (wrote) throw new Error("/cache/zig-global/p is writable");' \
+    outcome=passed exits=0,0
+
+# --- R19: a job renames zig-global; the next check and the end of the job cope -
+# The package mount sits below the renamed directory. The job must still end
+# with `done` and a promoted cache, and the next job on the lane must work with
+# a fresh, read-only p/.
+reset_repo
+scenario rename-zig-global '
+sh("mv /cache/zig-global /cache/gg && mkdir -p /cache/zig-global/p");
+if (out("test -d /cache/gg/p && echo yes") !== "yes") throw new Error("the rename did not happen");' "$ok_probe" \
+    outcome=passed exits=0,0 cache_updated=true
+scenario after-rename '
+let wrote = true;
+try { execSync("touch /cache/zig-global/p/planted", {stdio: "pipe"}); } catch { wrote = false; }
+if (wrote) throw new Error("p/ is writable after a rename on the previous job");
+sh("ls /cache/zig-global/p | head -1 | grep -q .");   // the image packages are there' "$ok_probe" \
+    outcome=passed exits=0,0 cache_updated=true
+
+# --- R19: a stale image ends the run early; the cache is still unmounted ------
+reset_repo
+printf '9.9.9\n' >"$work/repo/.zig-version"
+put_probes "$ok_probe" "$ok_probe"
+run_vm stale-image
+expect stale-image outcome=infrastructure infra_has=.zig-version
+if [ -n "$syntax_only" ]; then :
+elif ! grep -q 'guest console (tail)' "$work/results/stale-image.out"; then
+    fail "stale-image: the guest console was not shown, so an unmount failure would go unseen"
+elif grep -q 'cannot unmount the cache' "$work/results/stale-image.out"; then
+    fail "stale-image: the guest could not unmount the cache disk after the error"
+else pass "stale-image: no unmount failure on the console"; fi
+reset_repo
+scenario after-stale "$ok_probe" "$ok_probe" outcome=passed exits=0,0
+
+# --- planted links on the cache disk: refused, never followed -----------------
+reset_repo
+scenario plant 'sh("rm -rf /cache/zig-local && ln -s /etc /cache/zig-local");' "$ok_probe" outcome=passed exits=0,0
+put_probes "$ok_probe" "$ok_probe"
+run_vm after-plant
+expect after-plant outcome=infrastructure "infra_has=refusing cache/zig-local: it is a symbolic link"
+# A refusal leaves the lane as it is, so recovery is a cold start.
+put_probes "$ok_probe" "$ok_probe"
+run_vm after-cold --cold
+expect after-cold outcome=passed exits=0,0
+
+# --- committed links in the source tree: refused, never followed --------------
+for target in zig-pkg frontend/node_modules; do
+    reset_repo
+    mkdir -p "$work/repo/$(dirname "$target")"
+    rm -rf "${work:?}/repo/$target"
+    ln -s /etc "$work/repo/$target"
+    label="srclink-$(printf %s "$target" | tr / _)"
+    put_probes "$ok_probe" "$ok_probe"
+    run_vm "$label" --cold
+    expect "$label" outcome=infrastructure "infra_has=refusing src/$target: it is a symbolic link"
+done
+
+# --- containment between checks, inside ONE VM --------------------------------
+# Check A leaves a setsid sleeper and proves it is running before it ends;
+# check B must find none. Without containment B exits 1.
+reset_repo
+scenario escapee '
+sh("(setsid sleep 1000 >/dev/null 2>&1 &)");
+sh("for i in $(seq 100); do grep -qx sleep /proc/[0-9]*/comm && exit 0; sleep 0.05; done; echo the sleeper never started >&2; exit 1");' '
+sh("! grep -qx sleep /proc/[0-9]*/comm");' \
+    outcome=passed exits=0,0
+
+# --- orphans are reaped while the check runs (the PID-1 bug) ------------------
+scenario orphan-reaped '
+sh(`pid=$( (sleep 0.2 >/dev/null 2>&1 & echo $!) ); for i in $(seq 500); do kill -0 "$pid" 2>/dev/null || exit 0; sleep 0.01; done; echo the orphan was never reaped >&2; exit 1`);' "$ok_probe" \
+    outcome=passed exits=0,0
+
+# --- memory: a hog is its own check, killed whole, and the next check runs ----
+# The checks get about 5.2 GiB; 6000 MiB cannot be satisfied. The hog grows in
+# small steps, because the kernel refuses one request larger than RAM before any
+# limit applies. The cgroup is an OOM group, so node is killed too and the check
+# reports 137; a hog that is refused or finishes exits 1 or 0.
+scenario memory-hog '
+sh(`python3 -I - <<"P"
+step = 32 * 1024 * 1024
+held = []
+for i in range(6000 * 1024 * 1024 // step):
+    b = bytearray(step)
+    b[::4096] = bytes([1]) * len(b[::4096])
+    held.append(b)
+print("the hog got all it asked for")
+P`);' \
+    'sh("python3 -I -c \"print(2 + 2)\"");' \
+    outcome=failed exits=137,0
+
+# --- pids: a fork loop must hit pids.max, and the next check runs -------------
+# 6000 sleepers cannot exist under pids.max=4096. The probe fails if fork never
+# failed, so a missing limit cannot pass.
+scenario pids-limit '
+sh(`python3 -I - <<"P"
+import os, signal, sys
+kids = []
+failed_at = None
+try:
+    for i in range(6000):
+        pid = os.fork()
+        if pid == 0:
+            signal.pause(); os._exit(0)
+        kids.append(pid)
+except OSError as e:
+    failed_at = len(kids)
+for k in kids:
+    try: os.kill(k, signal.SIGKILL)
+    except OSError: pass
+for k in kids:
+    try: os.waitpid(k, 0)
+    except OSError: pass
+print("fork failed after", failed_at, "children")
+sys.exit(0 if failed_at is not None and 3000 < failed_at <= 4096 else 1)
+P`);' "$ok_probe" outcome=passed exits=0,0
+
+# --- privileges: try the dangerous things and require EACCES/EPERM ------------
+scenario privileges '
+sh(`python3 -I - <<"P"
+import errno, glob, os, sys
+def must_fail(what, fn, errs=(errno.EACCES, errno.EPERM)):
+    try:
+        fn()
+    except OSError as e:
+        if e.errno in errs: return
+        print(what, "failed with the wrong error", e); sys.exit(1)
+    print(what, "was allowed"); sys.exit(1)
+if os.getuid() == 0: print("running as root"); sys.exit(1)
+disks = glob.glob("/dev/vd[a-z]")
+ports = glob.glob("/dev/vport*")
+if not disks or not ports: print("no block or port devices to try", disks, ports); sys.exit(1)
+for d in disks + ports: must_fail("open " + d, lambda d=d: os.close(os.open(d, os.O_RDONLY)))
+must_fail("kill 1", lambda: os.kill(1, 9))
+must_fail("read /proc/1/environ", lambda: open("/proc/1/environ").read())
+must_fail("write core_pattern", lambda: open("/proc/sys/kernel/core_pattern", "w").write("x"))
+must_fail("write sysrq-trigger", lambda: open("/proc/sysrq-trigger", "w").write("b"))
+must_fail("write modules_disabled", lambda: open("/proc/sys/kernel/modules_disabled", "w").write("0"))
+must_fail("unshare user namespace", lambda: os.unshare(os.CLONE_NEWUSER), (errno.EPERM, errno.ENOSPC, errno.EINVAL))
+must_fail("setuid 0", lambda: os.setuid(0))
+caps = [l.split()[1] for l in open("/proc/self/status") if l.startswith("Cap")]
+if any(int(c, 16) for c in caps): print("capabilities left", caps); sys.exit(1)
+if open("/proc/sys/kernel/core_pattern").read().strip() != "core": print("core_pattern"); sys.exit(1)
+if open("/proc/sys/kernel/modules_disabled").read().strip() != "1": print("modules not locked"); sys.exit(1)
+P`);
+sh("test -z \"$(find / -xdev -perm /6000 -type f 2>/dev/null | head -1)\"");' "$ok_probe" \
+    outcome=passed exits=0,0
+
+# --- input staleness: version files and lockfile links ------------------------
+for f in .zig-version .node-version; do
+    reset_repo
+    printf '9.9.9\n' >"$work/repo/$f"
+    label="stale-$(printf %s "$f" | tr -d .-)"
+    put_probes "$ok_probe" "$ok_probe"
+    run_vm "$label" --cold
+    expect "$label" outcome=infrastructure infra_has="$f"
+done
+reset_repo
+# The same choice as in `build`: the image records this file and the guest reads it.
+if [ -f "$work/repo/frontend/bun.lock" ]; then lock=frontend/bun.lock; else lock=frontend/package-lock.json; fi
+ln -sf /etc/passwd "$work/repo/$lock"
+put_probes "$ok_probe" "$ok_probe"
+run_vm lockfile-link --cold
+expect lockfile-link outcome=infrastructure "infra_has=refusing src/$lock: it is a symbolic link"
+
+# --- ready comes after prepare -------------------------------------------------
+# The JSON report's boot phase covers boot and prepare; it is shown, not
+# asserted, because the value depends on the machine.
+reset_repo
+scenario ready-order "$ok_probe" "$ok_probe" outcome=passed exits=0,0
+[ -n "$syntax_only" ] || python3 -I -c 'import json,sys; print("info: phases_ms", json.load(open(sys.argv[1]))["phases_ms"])' "$work/results/ready-order.json"
+
+if [ "$failures" -eq 0 ]; then echo "test-vm: all passed"; else echo "test-vm: $failures failure(s)" >&2; exit 1; fi
