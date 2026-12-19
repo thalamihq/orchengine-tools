@@ -59,6 +59,11 @@ guard
 for tool in $([ -n "$syntax_only" ] && echo "git python3 tar node" || echo "podman git awk python3 tar"); do command -v "$tool" >/dev/null || { echo "test-vm: $tool is required" >&2; exit 2; }; done
 [ -n "$syntax_only" ] || [ -e /dev/kvm ] || { echo "test-vm: /dev/kvm is required" >&2; exit 2; }
 
+if [ -z "$syntax_only" ]; then
+    podman image exists localhost/orchengine-ci-bootbox || { echo "test-vm: no container image localhost/orchengine-ci-bootbox; see README.md" >&2; exit 2; }
+    [ -x "$BOOTBOX/out/bin/ci-run" ] || { echo "test-vm: no $BOOTBOX/out/bin/ci-run; see README.md" >&2; exit 2; }
+fi
+
 commit="$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["orchengine_commit"])' "$image/manifest.json")"
 git -C "$orch" cat-file -e "$commit^{commit}" || { echo "test-vm: $commit is not in $orch" >&2; exit 2; }
 
@@ -190,6 +195,7 @@ if (out("cat /proc/sys/net/unix/max_dgram_qlen") !== "512") throw new Error("max
 // Node raises its own soft limit, so the soft one is read in the stub that bash runs.
 if (out("ulimit -Hn") !== "524288") throw new Error("nofile, hard");
 if (out("hostname") !== "orchengine-ci") throw new Error("hostname");
+sh("[ \"$(cat <(echo substituted))\" = substituted ]");  // needs /dev/fd
 sh("llvm-symbolizer --version >/dev/null");        // TSan suppressions match by function name' "$ok_probe" \
     outcome=passed exits=0,0 cache_updated=true
 
@@ -277,11 +283,9 @@ put_probes "$ok_probe" "$ok_probe"
 run_vm stale-image
 expect stale-image outcome=infrastructure infra_has=.zig-version
 if [ -n "$syntax_only" ]; then :
-elif ! grep -q 'guest console (tail)' "$work/results/stale-image.out"; then
-    fail "stale-image: the guest console was not shown, so an unmount failure would go unseen"
-elif grep -q 'cannot unmount the cache' "$work/results/stale-image.out"; then
-    fail "stale-image: the guest could not unmount the cache disk after the error"
-else pass "stale-image: no unmount failure on the console"; fi
+elif grep -q 'unmounted the cache disk after an error' "$work/results/stale-image.out"; then
+    pass "stale-image: the guest unmounted the cache disk"
+else fail "stale-image: the console does not say that the cache disk was unmounted"; tail -15 "$work/results/stale-image.out" >&2; fi
 reset_repo
 scenario after-stale "$ok_probe" "$ok_probe" outcome=passed exits=0,0
 

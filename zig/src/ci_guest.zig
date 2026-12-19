@@ -976,12 +976,25 @@ fn mountEssentials() SysError!void {
     if (!exists("/dev/null")) try mountFs("devtmpfs", "/dev", "devtmpfs", 0, null);
 }
 
+/// Links that udev or systemd makes on a normal host and devtmpfs does not.
+/// Bash's process substitution, `<(...)`, opens /dev/fd/N.
+const dev_links = [_][2][:0]const u8{
+    .{ "/proc/self/fd", "/dev/fd" },
+    .{ "/proc/self/fd/0", "/dev/stdin" },
+    .{ "/proc/self/fd/1", "/dev/stdout" },
+    .{ "/proc/self/fd/2", "/dev/stderr" },
+};
+
 /// Every in-memory filesystem has a size, so a check that fills one meets the
 /// cgroup's limit and not the guest's OOM killer. `devpts` takes no setuid
 /// files and no executables.
 fn mountRest(arena: Allocator, budget: cgroup.Budget) !void {
     _ = linux.mkdir("/dev/pts", 0o755);
     _ = linux.mkdir("/dev/shm", 0o755);
+    for (dev_links) |link| {
+        const rc = linux.symlink(link[0], link[1]);
+        if (linux.errno(rc) != .EXIST) try sys(link[1], rc);
+    }
     const nosuid_nodev = linux.MS.NOSUID | linux.MS.NODEV;
     try mountFs("devpts", "/dev/pts", "devpts", linux.MS.NOSUID | linux.MS.NOEXEC, "mode=0620,ptmxmode=0666");
     try mountFs("tmpfs", "/dev/shm", "tmpfs", nosuid_nodev, try zpath(arena, "mode=1777,size={d}m", .{budget.shm_mib}));
@@ -1243,8 +1256,13 @@ fn powerOff() noreturn {
     releasePackages(true, &diag) catch log.err("{s}", .{diag.text()});
     // Not lazy: the host checks the cache disk's superblock, and a failure here
     // must show on the console, which ci-run prints after an infrastructure error.
+    // EINVAL: not mounted, because the job ended well or never got that far.
     const cache_rc = linux.umount2("/cache", 0);
-    if (failed(cache_rc)) log.err("cannot unmount the cache disk: {s}", .{@tagName(linux.errno(cache_rc))});
+    switch (linux.errno(cache_rc)) {
+        .SUCCESS => log.info("unmounted the cache disk after an error", .{}),
+        .INVAL => {},
+        else => |e| log.err("cannot unmount the cache disk: {s}", .{@tagName(e)}),
+    }
     _ = linux.umount2("/mnt/job", 0);
     _ = linux.reboot(.MAGIC1, .MAGIC2, .POWER_OFF, null);
     linux.exit_group(0);

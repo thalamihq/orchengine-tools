@@ -8,8 +8,11 @@ over virtio-serial. The agent is `zig/src/ci_guest.zig`.
 
 ```bash
 cd zig
-nice -n 10 ci-image/build ~/.cache/orchengine-ci/images/dev ~/Projects/orchengine
+nice -n 10 ci-image/build ~/.cache/orchengine-ci/image ~/Projects/orchengine
 ```
+
+That is where `ci-run vm` looks by default; see [ci-run](../README.md#ci-run).
+The image is built from the checkout's `HEAD`, not from its working tree.
 
 Needs rootless podman, zig (the pinned version), git, e2fsprogs 1.47+
 (`mke2fs -d` reads a tarball, `debugfs` checks the result) and GNU `mv` 9.5+
@@ -173,5 +176,19 @@ This runs the agent's `--dev` mode in a rootless podman container and checks
 exit codes, pipefail, the unprivileged user, timeout kills, and that processes
 which leave their process group do not survive. Mounts, overlays, the virtio
 ports and power-off only exist in a VM; `ci-image/test-vm` covers them.
-It boots real VMs (6 GiB each, one at a time) with hostile jobs and applies the
-same memory guard.
+
+## Testing the agent in a VM
+
+`test-vm` boots real VMs (6 GiB each, one at a time) with hostile jobs. It runs
+`ci-run` and QEMU in a container, so the host needs only podman and `/dev/kvm`.
+Build both once, and again after a change to the host side:
+
+```bash
+cd zig
+podman build -t localhost/orchengine-ci-bootbox -f ci-image/test-vm.Containerfile ci-image
+zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe --prefix ~/.cache/orchengine-ci/bootbox/out
+ci-image/test-vm ~/.cache/orchengine-ci/image ~/Projects/orchengine
+```
+
+It refuses to start when MemAvailable is under 10 GiB or under 1 GiB of swap is
+free.

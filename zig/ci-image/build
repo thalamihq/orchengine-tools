@@ -77,10 +77,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The image must agree with the checkout it will run jobs from.
-want_zig="$(tr -d '[:space:]' <"$orch/.zig-version")"
+ctx="$scratch/context"
+mkdir -p "$ctx/bin" "$ctx/tools/zig" "$ctx/orchengine" "$ctx/initrd" "$scratch/stage"
+
+# Everything below reads this copy of HEAD, never the working tree.
+orch_commit="$(git -C "$orch" rev-parse HEAD)"
+git -C "$orch" archive "$orch_commit" | tar -x -C "$ctx/orchengine"
+src="$ctx/orchengine"
+
+# The image must agree with the commit it will run jobs from.
+want_zig="$(tr -d '[:space:]' <"$src/.zig-version")"
 [ "$want_zig" = "$ZIG_VERSION" ] || die "pins.env has zig $ZIG_VERSION, orchengine wants $want_zig"
-want_node="$(tr -d '[:space:]' <"$orch/.node-version")"
+want_node="$(tr -d '[:space:]' <"$src/.node-version")"
 case "$NODE_VERSION" in
     "$want_node".*) ;;
     *) die "pins.env has node $NODE_VERSION, orchengine wants major $want_node" ;;
@@ -92,8 +100,8 @@ esac
 version_re='^[0-9]+\.[0-9]+\.[0-9]+$'
 [[ "$want_zig" =~ $version_re ]] || die "orchengine .zig-version is not a x.y.z version"
 [[ "$want_node" =~ ^[0-9]+$ ]] || die "orchengine .node-version is not a major version number"
-if [ -f "$orch/.bun-version" ]; then
-    BUN_VERSION="$(tr -d '[:space:]' <"$orch/.bun-version")"
+if [ -f "$src/.bun-version" ]; then
+    BUN_VERSION="$(tr -d '[:space:]' <"$src/.bun-version")"
     [[ "$BUN_VERSION" =~ $version_re ]] || die "orchengine .bun-version is not a x.y.z version"
 else
     BUN_VERSION="$BUN_DEFAULT_VERSION"
@@ -102,15 +110,9 @@ pin="BUN_SHA256_${BUN_VERSION//./_}"
 BUN_SHA256="${!pin:-}"
 [ -n "$BUN_SHA256" ] || die "pins.env has no $pin for bun $BUN_VERSION"
 # Bun's lockfile wins when the source has one; otherwise npm's.
-if [ -f "$orch/frontend/bun.lock" ]; then LOCKFILE=frontend/bun.lock; else LOCKFILE=frontend/package-lock.json; fi
+if [ -f "$src/frontend/bun.lock" ]; then LOCKFILE=frontend/bun.lock; else LOCKFILE=frontend/package-lock.json; fi
 log "bun $BUN_VERSION, frontend lockfile $LOCKFILE"
 [ "$(zig version)" = "$ZIG_VERSION" ] || die "host zig is $(zig version), need $ZIG_VERSION"
-
-ctx="$scratch/context"
-mkdir -p "$ctx/bin" "$ctx/tools/zig" "$ctx/orchengine" "$ctx/initrd" "$scratch/stage"
-
-git -C "$orch" archive HEAD | tar -x -C "$ctx/orchengine"
-orch_commit="$(git -C "$orch" rev-parse HEAD)"
 
 # The lint tools are the ones the tested commit's CI builds: the orchengine-tools
 # commit named by ORCHENGINE_TOOLS_REF in its ci.yml, not this branch. That
@@ -118,7 +120,7 @@ orch_commit="$(git -C "$orch" rev-parse HEAD)"
 # an ancestor of origin/main, never an arbitrary ref someone made available.
 tools_ref="$(sed -n 's/^ *ORCHENGINE_TOOLS_REF: *\([0-9a-f]\{40\}\) *$/\1/p' \
     "$ctx/orchengine/.github/workflows/ci.yml" | head -n 1)"
-[ -n "$tools_ref" ] || die "no ORCHENGINE_TOOLS_REF in $orch's .github/workflows/ci.yml"
+[ -n "$tools_ref" ] || die "no ORCHENGINE_TOOLS_REF in $orch_commit's .github/workflows/ci.yml"
 repo_root="$(git -C "$zig_dir" rev-parse --show-toplevel)"
 git -C "$repo_root" cat-file -e "$tools_ref^{commit}" 2>/dev/null \
     || die "tools ref $tools_ref is not in this repository; fetch it first"

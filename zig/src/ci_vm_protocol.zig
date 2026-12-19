@@ -142,7 +142,12 @@ pub const Protocol = struct {
         const t = self.timing;
         return switch (self.phase) {
             .awaiting_ready => .{ .what = "boot", .ms = t.boot_limit_ms },
-            .idle => .{ .what = "the next check", .ms = t.idle_limit_ms },
+            // After the last check the guest flushes and unmounts the cache
+            // before it sends `done`.
+            .idle => if (self.next == self.names.len)
+                .{ .what = "shutdown", .ms = t.shutdown_limit_ms }
+            else
+                .{ .what = "the next check", .ms = t.idle_limit_ms },
             .running => .{ .what = "the running check", .ms = t.check_grace_ms + self.runningTimeoutMs() },
             .done, .failed => .{ .what = "shutdown", .ms = t.shutdown_limit_ms },
         };
@@ -546,6 +551,19 @@ test "limits follow the phase" {
         \\{"event":"start","check":"alpha"}
     );
     try std.testing.expectEqual(p.timing.check_grace_ms + 5_000, p.limit().ms);
+    try p.feed(
+        \\{"event":"end","check":"alpha","exit_code":0,"timed_out":false,"duration_ms":1,"max_rss_kb":1}
+    );
+    try std.testing.expectEqual(p.timing.idle_limit_ms, p.limit().ms);
+    try p.feed(
+        \\{"event":"start","check":"beta"}
+    );
+    try p.feed(
+        \\{"event":"end","check":"beta","exit_code":0,"timed_out":false,"duration_ms":1,"max_rss_kb":1}
+    );
+    // Nothing is left to start: the guest is flushing the cache.
+    try std.testing.expectEqualStrings("shutdown", p.limit().what);
+    try std.testing.expectEqual(p.timing.shutdown_limit_ms, p.limit().ms);
 }
 
 test "line splitter joins chunks, handles CRLF and drops oversized lines once" {

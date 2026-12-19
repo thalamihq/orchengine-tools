@@ -69,7 +69,8 @@ acceptable (`refused commit`) and a commit and image that pin different tools
 in `infrastructure_failure`, so a scheduler can tell that retrying the same
 commit and image will be refused again.
 
-- **Image.** The image directory holds `vmlinuz`, `initrd.img`, `root.ext4` and
+- **Image.** Build it with [`ci-image/build`](ci-image/README.md). The image
+  directory holds `vmlinuz`, `initrd.img`, `root.ext4` and
   `manifest.json`: `{"version": 1, "digest": "sha256:...", "tools_ref":
   "<40-hex commit>"}`. `digest` is what the guest reports in `ready`;
   `tools_ref` is the orchengine-tools commit the image's `orche` was built

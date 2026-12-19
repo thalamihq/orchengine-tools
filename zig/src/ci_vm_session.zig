@@ -80,6 +80,10 @@ pub const Spec = struct {
     /// Readable when the user asked to stop (self-pipe from the signal handler).
     interrupt_fd: ?sys.Fd = null,
     disk: ?DiskWatch = null,
+    /// How long a guest that reported an error may take to power off. It logs a
+    /// failed unmount on the console after the report, so killing it at once
+    /// would lose that. The run has failed either way.
+    error_linger_ms: u64 = 15_000,
 };
 
 const Channels = struct {
@@ -224,16 +228,20 @@ pub fn run(io: std.Io, arena: Allocator, spec: Spec) Result {
     var verdict: ?Kind = null;
     var verdict_detail: []const u8 = "";
     var last_disk_ms: u64 = 0;
+    var linger_end: ?u64 = null;
 
     loop: while (true) {
+        const now = st.now();
         if (st.ended) |k| {
-            verdict = k;
-            break :loop;
+            if (linger_end == null) linger_end = now + spec.error_linger_ms;
+            if (k != .guest_error or now >= linger_end.?) {
+                verdict = k;
+                break :loop;
+            }
         }
         const lim = spec.protocol.limit();
-        const now = st.now();
         const phase_deadline = st.last_event_ms + lim.ms;
-        const deadline = @min(spec.overall_timeout_ms, phase_deadline);
+        const deadline = linger_end orelse @min(spec.overall_timeout_ms, phase_deadline);
         if (now >= deadline) {
             verdict = .hung;
             verdict_detail = if (spec.overall_timeout_ms <= phase_deadline)
@@ -366,7 +374,6 @@ fn drain(st: *State, channels: Channels, stderr_fd: sys.Fd, buf: []u8) void {
             const n = sys.readAvailable(o.fd, buf) catch break;
             if (n == 0) break;
             handle(st, buf[0..n], o.source);
-            if (st.ended != null) return;
         }
     }
 }
@@ -389,6 +396,7 @@ const Options = struct {
     /// A FIFO the fake raises the interrupt through, as "$1/interrupt".
     with_interrupt: bool = false,
     disk: ?DiskWatch = null,
+    error_linger_ms: u64 = 120_000,
 };
 
 const prelude =
@@ -460,6 +468,7 @@ fn runFakeKeeping(alloc: Allocator, script_body: []const u8, opts: Options) !Kep
         .expected_image = opts.expected_image,
         .interrupt_fd = interrupt_fd,
         .disk = opts.disk,
+        .error_linger_ms = opts.error_linger_ms,
     });
     out.detail = try alloc.dupe(u8, protocol.detail());
     out.log_text = try alloc.dupe(u8, log_w.buffered());
@@ -601,6 +610,34 @@ test "a guest agent error is reported as such" {
     , .{});
     try std.testing.expectEqual(Kind.guest_error, o.result.kind);
     try std.testing.expectEqualStrings("no space left", o.detail);
+}
+
+test "what a guest logs on the console after an error is kept" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const o = try runFake(arena.allocator(),
+        \\ready
+        \\echo '{"event":"error","message":"no space left"}' >> "$r"
+        \\sleep 0.5
+        \\echo 'cannot unmount the cache disk' >> "$1/console.out"
+        \\
+    , .{});
+    try std.testing.expectEqual(Kind.guest_error, o.result.kind);
+    try std.testing.expectEqualStrings("no space left", o.detail);
+    try std.testing.expect(mem.indexOf(u8, o.result.console, "cannot unmount the cache disk") != null);
+}
+
+test "a guest that reports an error and stays up is killed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const script = stubborn ++
+        \\ready
+        \\echo '{"event":"error","message":"no space left"}' >> "$r"
+        \\
+    ++ survivor_marker;
+    const o = try runFakeKeeping(arena.allocator(), script, .{ .error_linger_ms = 200 });
+    try std.testing.expectEqual(Kind.guest_error, o.outcome.result.kind);
+    try std.testing.expect(o.outcome.result.killed_by_host and !o.survived);
 }
 
 test "a process that cannot start is a spawn failure" {
