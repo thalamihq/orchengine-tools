@@ -45,6 +45,17 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(github_wire);
 
+    const ci_run_mod = b.createModule(.{
+        .root_source_file = b.path("src/ci_run.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const ci_run = b.addExecutable(.{
+        .name = "ci-run",
+        .root_module = ci_run_mod,
+    });
+    b.installArtifact(ci_run);
+
     const worker_mod = b.createModule(.{
         .root_source_file = b.path("src/worker.zig"),
         .target = target,
@@ -110,6 +121,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // The end-to-end tests of ci-run run the real binary, which is built first.
+    const e2e_options = b.addOptions();
+    e2e_options.addOptionPath("ci_run_bin", ci_run.getEmittedBin());
+    test_mod.addImport("e2e_options", e2e_options.createModule());
     const tests = b.addTest(.{
         .root_module = test_mod,
     });

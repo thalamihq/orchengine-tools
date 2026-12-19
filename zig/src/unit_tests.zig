@@ -22,6 +22,22 @@ test {
     _ = @import("github_wire.zig");
     _ = @import("github_wire_extract.zig");
     _ = @import("github_wire_gen.zig");
+    _ = @import("ci_checks.zig");
+    _ = @import("ci_vm_protocol.zig");
+    _ = @import("ci_vm_sys.zig");
+    _ = @import("ci_vm_args.zig");
+    _ = @import("ci_vm_log.zig");
+    _ = @import("ci_vm_qemu.zig");
+    _ = @import("ci_vm_session.zig");
+    _ = @import("ci_vm_lane.zig");
+    _ = @import("ci_vm_exec.zig");
+    _ = @import("ci_vm_ext4.zig");
+    _ = @import("ci_vm_source.zig");
+    _ = @import("ci_vm_state.zig");
+    _ = @import("ci_vm_tree.zig");
+    _ = @import("ci_vm_report.zig");
+    _ = @import("ci_run.zig");
+    _ = @import("ci_run_e2e.zig");
 }
 
 test "every source file with tests is imported by the test root" {

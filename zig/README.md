@@ -38,6 +38,167 @@ Commands:
 tooling is not: `zlint-rules-build`, `zlint-rules-test`, `zlint-rules-golden`,
 and `zlint-release` all run on macOS (aarch64 and x86_64) as well as Linux.
 
+## ci-run
+
+`ci-run vm` runs the CI checks for one `orchengine` commit in a throwaway
+QEMU/KVM virtual machine with no network device, and reports how long each
+check took. Linux only; needs `qemu-system-x86_64` with KVM, `git`, `mke2fs`
+(e2fsprogs), `nice`, `taskset`, `choom`, `setpriv`, and a filesystem with
+reflinks (btrfs, xfs) for the state directory.
+
+```bash
+cd ~/Projects/orchengine-tools/zig
+zig build -Doptimize=ReleaseSafe
+./zig-out/bin/ci-run vm --repo ~/Projects/orchengine --commit "$(git -C ~/Projects/orchengine rev-parse HEAD)" \
+  --tier push --cpu-set 12-15
+```
+
+Options: `--tier push|premerge`, `--image DIR` (default `<state>/image`),
+`--state DIR` (default `~/.cache/orchengine-ci`), `--cache NAME`, `--cold`,
+`--cpus 4`, `--cpu-set LIST`, `--memory 6144` (MiB), `--keep-going`,
+`--only a,b`, `--keep-results 200`, `--min-free-gib 20`,
+`--min-spare-memory-mib 3072`. The `javascript` and
+`ui` checks use Bun when the commit has `frontend/bun.lock` and npm otherwise.
+
+Exit status: 0 all checks passed, 1 a check failed, 2 usage, 75 infrastructure
+failure. 75 covers a crash, a hang, an interrupt (`SIGINT`, `SIGTERM`,
+`SIGHUP`), a bad image, a protocol violation, a busy cache lane, low disk space,
+and two refusals that happen before any VM starts: a commit whose tree is not
+acceptable (`refused commit`) and a commit and image that pin different tools
+(`tools ref mismatch`). Those two still exit 75, but the JSON report names them
+in `infrastructure_failure`, so a scheduler can tell that retrying the same
+commit and image will be refused again.
+
+- **Image.** The image directory holds `vmlinuz`, `initrd.img`, `root.ext4` and
+  `manifest.json`: `{"version": 1, "digest": "sha256:...", "tools_ref":
+  "<40-hex commit>"}`. `digest` is what the guest reports in `ready`;
+  `tools_ref` is the orchengine-tools commit the image's `orche` was built
+  from. A run is refused when `tools_ref` is not exactly the
+  `ORCHENGINE_TOOLS_REF` in the commit's `.github/workflows/ci.yml`, or when
+  either is missing; the message names both values. The root image has to carry
+  what the checks run: `bash` (the checks run through `bash -c`), `git`, the Zig
+  version the commit pins, Bun or Node with npm, `orche` and the `ORCHENGINE_TOOLS`
+  directory for `orche check --release`. The image's staleness check also
+  covers `frontend/package.json`, next to the lockfile.
+  `ORCHENGINE_TOOLS_REF` counts only when the file has it exactly once, as a
+  plain key directly under the top-level `env:` with a matching pair of quotes
+  or none. Any second spelling (a job or step `env:`, a block scalar, a flow
+  mapping, a quoted key) makes the ref unknowable, because CI could use another
+  one, and the commit is refused as a `tools ref mismatch`. This check is for an
+  image that is out of date. It is no defence against a hostile commit, which can
+  hide the name behind a YAML escape or have its workflow use other tools; the VM
+  runs the image's own tools either way. A `ci.yml` over 1 MiB or unreadable is
+  refused as a `refused commit`.
+- **Source.** The commit is untrusted input. Its whole tree is validated before
+  anything is written: no path component git treats as `.git` (any case, and the
+  HFS and NTFS spellings), no duplicate path, no entry that is also the parent of
+  another, no symlink target over 4096 bytes, no mode but 100644, 100755, 120000
+  and 160000, at most 100000 files and 1 GiB of content. The limits are checked
+  on the file list, which git stops writing once it passes a size cap, before
+  any blob is read: a small commit can name one subtree many times. A refused
+  commit is named by path and reason. Files are the commit's blobs read raw with
+  `git cat-file`, one at a time from a scratch file, written through directory
+  descriptors that never follow a symlink, with symlinks created last, so neither
+  `.gitattributes` nor local git filters can change what is staged and nothing
+  can land outside the stage. Scratch files live next to the stage, not in it:
+  the job disk holds `job.json` and `src` and nothing else. Each file's
+  modification time is derived from its blob id, so a file that is the same in
+  two commits keeps its time, and Zig's cache (which keys a file on path, size,
+  inode and time) keeps its entry. Equal times do not prove equal bytes: only 28
+  bits of the id become seconds, so two different files share a time with a
+  probability near 2^-28, and a stale hit would also need the same path, size and
+  inode. The inode follows the order in which `mke2fs -d` adds files, so it
+  changes when files are added or removed before it. When a selected check reads
+  git state (`generation-check`, `system-tests`, `ui`), `.git` holds a one-commit
+  repository with no history of the real one. It is built with plumbing only
+  (`hash-object --no-filters`, `update-index --index-info`, `write-tree`,
+  `commit-tree`), never `git add`, so no configuration or attribute from the
+  commit is interpreted on the host.
+- **Host helpers.** `git` and `mke2fs` run under `setpriv --pdeathsig SIGKILL`,
+  so they die with `ci-run`; each has a deadline, its output is capped while it
+  runs, and the interrupt ends it. Their standard error can contain names from
+  the commit, so it is sanitized line by line before it is shown.
+- **Disks.** The guest sees virtio disks with serials `root` and `job`
+  (read-only) and `cache` (read-write). `job` is built with `mke2fs -d` and
+  holds `/job.json` and `/src`. The two virtio-serial ports are
+  `org.orchengine.log` (raw output) and `org.orchengine.result` (JSON lines).
+- **Cache lane.** `<state>/lanes/<name>/cache.ext4` is a sparse ext4 image of
+  48 GiB apparent size under an exclusive lock. A job writes a reflink clone, and
+  the clone replaces the lane only when the guest sent `done`, QEMU exited 0 and
+  the clone's ext4 superblock says it was cleanly unmounted (correct magic, no
+  journal recovery pending, no recorded errors, state valid). QEMU can exit 0
+  after a guest panic or reset, so the exit status alone is not enough. After a
+  failed check the lane is still replaced; after a crash, hang, interrupt,
+  protocol violation or unclean image the clone is discarded. `--cold` boots from
+  an empty cache and still replaces the lane on a clean run. A lane is never
+  deleted automatically. When one fills up (a build then fails with no space) or
+  has gone bad, delete `<state>/lanes/<name>/` while no run uses it; the next run
+  of that lane formats a new one. `<state>/jobs/<lane>` holds the job in
+  progress and is removed when it ends.
+- **Memory.** A run refuses to start (exit 75) unless the machine has the
+  guest's `--memory` plus `--min-spare-memory-mib` (default 3072) available; 0
+  turns the check off. It looks once, before the VM starts. QEMU also runs with
+  an OOM score adjustment of 500, so the kernel ends the guest before ordinary
+  programs. systemd-oomd picks whole units and ignores that score: run `ci-run`
+  in a unit of its own, not in the terminal's or the desktop session's.
+- **State directory.** A run refuses to start when less than `--min-free-gib`
+  (default 20) GiB are free where the state lives, and says how much is free.
+  `<state>/results` keeps the newest `--keep-results` (default 200) pairs of
+  `.json` and `.log` and removes older ones before a run starts; a run still in
+  progress (no `.json` yet, process alive) is never removed, and does not count.
+  The cache disk is 48 GiB and the guest may write all of it, so the free space
+  is also watched while the guest runs: about once a second the run is killed
+  when less than half of `--min-free-gib` is free, reported as an infrastructure
+  failure `low disk space` (exit 75), and its cache is not kept. Anything else
+  filling that filesystem triggers it too. A floor of a few GiB is too low: a
+  guest can write that much between two looks. `--min-free-gib 0` turns both
+  checks off. Lane names may not end in `.lock`, which is the name of a
+  lane's lock file.
+- **Trust.** A cache lane is writable by whatever code ran in it: a build
+  script, a test or a dependency from one run can leave files that the next run
+  of the same lane uses, and the guest's `ci` user cannot tell them from honest
+  cache entries. Never share a lane between code of different trust. Use one
+  `--cache` name for pull request code (for example `pr`) and another for
+  pre-merge and trusted runs (for example `trusted`). Cache hits are only as
+  trustworthy as the least trusted code that ever used the lane.
+- **Containment.** QEMU runs with `-nodefaults -nic none -monitor none`, a
+  seccomp `-sandbox`, `-cpu host,vmx=off,svm=off` (no nested virtualization),
+  `nice 10`, pinned with `taskset`, first in line for the OOM killer through
+  `choom`, and under `setpriv --pdeathsig SIGKILL`, so
+  it dies if `ci-run` is killed. The host ends it with `SIGKILL`, not `SIGTERM`,
+  on a timeout, `SIGINT`, `SIGTERM`, `SIGHUP` or a protocol violation: a guest
+  or a stand-in that ignores `SIGTERM` cannot hold the host. The job directory
+  under `<state>/jobs/<lane>` is removed on exit, an interrupt during
+  preparation included; one left by a killed `ci-run` is removed when the same
+  lane next starts. A guest whose `ready` event names a different image than
+  `manifest.json` is stopped at once, reported as an infrastructure failure, and
+  its cache is discarded.
+- **Untrusted guest.** Result lines are parsed strictly: known fields only,
+  requested checks only, in order, in legal sequences. A result line over 4 KiB
+  is a protocol violation and ends the run; a log line over 8 KiB is replaced by
+  a notice; the log is capped at 64 MiB. Terminal escape sequences, C1 controls
+  and invalid UTF-8 are removed before output is printed or stored.
+- **Output.** A table of check, result, time and peak memory, then host phases
+  (prepare, boot, checks, shutdown, total). The same data, plus the log and, for
+  an infrastructure failure, QEMU's standard error and the console tail, is
+  written to `<state>/results/<id>-<sha>-<tier>.{json,log}`. The terminal is
+  never waited for: if it stops accepting output, output is dropped, counted and
+  announced, and the log file keeps everything. The flags of the shell's own
+  standard output are never changed: ci-run writes through a private
+  non-blocking reopening of it, so killing ci-run cannot leave a terminal
+  non-blocking. A regular file (`> log`) is written through the descriptor
+  itself, so `> log 2>&1` keeps both streams in order. A failed write to the log
+  file is counted, warned about on the terminal and recorded as
+  `log_write_errors` in the JSON report. File names with a control character
+  (any byte below 0x20, or 0x7f) are refused like any other bad path.
+
+The check sets are data in `src/ci_checks.zig`, derived from orchengine's
+`.github/workflows/ci.yml` and folded into one session. Two differences from
+`ci.yml` are deliberate. There is no release build: release builds run nightly
+and before a release, not on every merge. And there is no dependency preview
+(`zigdepends-preview`), which gates nothing. A green `ci-run` is therefore not
+a green `ci.yml`.
+
 ## github-wire
 
 `github-wire` extracts the selected GitHub issue/pull-request schemas from a
