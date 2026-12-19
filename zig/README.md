@@ -57,8 +57,9 @@ Options: `--tier push|premerge`, `--image DIR` (default `<state>/image`),
 `--state DIR` (default `~/.cache/orchengine-ci`), `--cache NAME`, `--cold`,
 `--cpus 4`, `--cpu-set LIST`, `--memory 6144` (MiB), `--keep-going`,
 `--only a,b`, `--keep-results 200`, `--min-free-gib 20`,
-`--min-spare-memory-mib 3072`. The `javascript` and
-`ui` checks use Bun when the commit has `frontend/bun.lock` and npm otherwise.
+`--min-spare-memory-mib 3072`. The commit must
+contain the Zig system-test harness (the `system_tests` build step) and the Bun
+frontend (`frontend/bun.lock`); rebase an older branch first.
 
 Exit status: 0 all checks passed, 1 a check failed, 2 usage, 75 infrastructure
 failure. 75 covers a crash, a hang, an interrupt (`SIGINT`, `SIGTERM`,

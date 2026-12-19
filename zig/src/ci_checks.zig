@@ -74,15 +74,11 @@ fn postgresCommand(comptime version: []const u8, comptime port: []const u8) []co
         "zig build test -Dpostgres-tests --test-timeout 60s";
 }
 
-// Commits before the Bun migration have no `frontend/bun.lock` and use npm.
-const javascript_command =
-    "if [ -f bun.lock ]; then bun run check:js && bun run typecheck:js && bun run test:js; " ++
-    "else npm run check:js && npm run typecheck:js && npm run test:js; fi";
+const javascript_command = "bun run check:js && bun run typecheck:js && bun run test:js";
 
 const ui_command =
     "(cd .. && zig build ui) && export ORCHENGINE_EDITOR_ASSETS_DIR=frontend/static && " ++
-    "if [ -f bun.lock ]; then bun --bun playwright test --config ui_test/playwright.config.mjs; " ++
-    "else npx playwright test --config ui_test/playwright.config.mjs; fi";
+    "bun --bun playwright test --config ui_test/playwright.config.mjs";
 
 pub const push = [_]Check{
     .{ .name = "orche-check", .command = "orche check --release .", .timeout_seconds = 900 },
@@ -185,26 +181,25 @@ fn findCheck(name: []const u8) Check {
     unreachable;
 }
 
-// Runs `command` in a scratch frontend directory whose `bun`, `npm`, `npx` and
-// `zig` record how they were called, and returns that record.
-fn runCommandWithFakeTools(arena: Allocator, command: []const u8, with_bun_lock: bool) ![]const u8 {
+// Runs `command` in a scratch frontend directory whose `bun` and `zig`
+// record how they were called, and returns that record.
+fn runCommandWithFakeTools(arena: Allocator, command: []const u8) ![]const u8 {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "bin");
     try tmp.dir.createDirPath(io, "frontend");
-    for ([_][]const u8{ "bun", "npm", "npx", "zig" }) |tool| {
+    for ([_][]const u8{ "bun", "zig" }) |tool| {
         const path = try arena.print("bin/{s}", .{tool});
         const script = try arena.print("#!/bin/sh\necho \"{s} $* assets=$ORCHENGINE_EDITOR_ASSETS_DIR\" >> \"$LOG\"\n", .{tool});
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = script, .flags = .{ .permissions = .executable_file } });
     }
-    if (with_bun_lock) try tmp.dir.writeFile(io, .{ .sub_path = "frontend/bun.lock", .data = "" });
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     var env = std.process.Environ.Map.init(arena);
     try env.put("PATH", try arena.print("{s}/bin:/usr/bin:/bin", .{base}));
     try env.put("LOG", try arena.print("{s}/log", .{base}));
     const result = try std.process.run(arena, io, .{
-        .argv = &.{ "bash", "-c", command },
+        .argv = &.{ "bash", "-euo", "pipefail", "-c", command },
         .environ_map = &env,
         .cwd = .{ .path = try arena.print("{s}/frontend", .{base}) },
     });
@@ -212,24 +207,20 @@ fn runCommandWithFakeTools(arena: Allocator, command: []const u8, with_bun_lock:
     return tmp.dir.readFileAlloc(io, "log", arena, .limited(4096));
 }
 
-test "javascript and ui use bun when the commit has bun.lock and npm otherwise" {
+test "javascript and ui run their steps in order with bun" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const js = findCheck("javascript");
     try std.testing.expectEqualStrings("frontend", js.cwd);
-    const js_bun = try runCommandWithFakeTools(a, js.command, true);
+    const js_bun = try runCommandWithFakeTools(a, js.command);
     try std.testing.expectEqualStrings("bun run check:js assets=\nbun run typecheck:js assets=\nbun run test:js assets=\n", js_bun);
-    const js_npm = try runCommandWithFakeTools(a, js.command, false);
-    try std.testing.expectEqualStrings("npm run check:js assets=\nnpm run typecheck:js assets=\nnpm run test:js assets=\n", js_npm);
 
     const ui = findCheck("ui");
     try std.testing.expectEqualStrings("frontend", ui.cwd);
-    const ui_bun = try runCommandWithFakeTools(a, ui.command, true);
+    const ui_bun = try runCommandWithFakeTools(a, ui.command);
     try std.testing.expectEqualStrings("zig build ui assets=\nbun --bun playwright test --config ui_test/playwright.config.mjs assets=frontend/static\n", ui_bun);
-    const ui_npm = try runCommandWithFakeTools(a, ui.command, false);
-    try std.testing.expectEqualStrings("zig build ui assets=\nnpx playwright test --config ui_test/playwright.config.mjs assets=frontend/static\n", ui_npm);
 }
 
 const tools_ref_key = "ORCHENGINE_TOOLS_REF";
@@ -392,7 +383,7 @@ test "every system test leg runs, and one that fails fails the check" {
     for ([_][]const u8{"none"} ++ legs) |failing| {
         try env.put("FAILING_LEG", failing);
         const r = try std.process.run(a, io, .{
-            .argv = &.{ "bash", "-c", system_tests },
+            .argv = &.{ "bash", "-euo", "pipefail", "-c", system_tests },
             .cwd = .{ .dir = tmp.dir },
             .environ_map = &env,
         });
