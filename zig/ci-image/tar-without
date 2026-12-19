@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Copies a tar archive without some of its members.
+
+usage: tar-without <in.tar> <out.tar> <member>...
+
+Every other byte is copied as it is. GNU tar 1.35's --delete is not usable here:
+on a 3 GB export it left stray members, or an archive it could not read again.
+"""
+import sys
+import tarfile
+
+source, target, *names = sys.argv[1:]
+drop = set(names)
+with tarfile.open(source, "r:") as archive:
+    members = [(m.offset, m.name.removeprefix("./") in drop) for m in archive]
+    end = archive.offset  # the end-of-archive blocks start here
+
+starts = [offset for offset, _ in members] + [end]
+with open(source, "rb") as src, open(target, "xb") as out:
+    for (start, dropped), stop in zip(members, starts[1:]):
+        if dropped:
+            continue
+        src.seek(start)
+        left = stop - start
+        while left:
+            chunk = src.read(min(left, 1 << 20))
+            if not chunk:
+                sys.exit(f"tar-without: {source} ends inside a member")
+            out.write(chunk)
+            left -= len(chunk)
+    out.write(b"\0" * 10240)

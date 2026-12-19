@@ -624,7 +624,7 @@ test "what a guest logs on the console after an error is kept" {
     , .{});
     try std.testing.expectEqual(Kind.guest_error, o.result.kind);
     try std.testing.expectEqualStrings("no space left", o.detail);
-    try std.testing.expect(mem.indexOf(u8, o.result.console, "cannot unmount the cache disk") != null);
+    try std.testing.expect(mem.find(u8, o.result.console, "cannot unmount the cache disk") != null);
 }
 
 test "a guest that reports an error and stays up is killed" {

@@ -37,7 +37,7 @@ done
 
 # Every tool is checked first: a missing one must not surface after an hour of building.
 for tool in podman zig git mke2fs e2fsck resize2fs dumpe2fs debugfs tar sha256sum install truncate \
-    nice awk sed head tr cut sort mktemp flock date readlink dirname basename mv rm cp grep; do
+    nice awk sed head tr cut sort cmp python3 mktemp flock date readlink dirname basename mv rm cp grep; do
     command -v "$tool" >/dev/null || die "$tool is required"
 done
 mv --help 2>&1 | grep -q -- '--exchange' || die "mv --exchange (coreutils 9.5+) is required"
@@ -193,12 +193,16 @@ printf 'orchengine-ci\n' >"$stage/etc/hostname"
 : >"$stage/etc/resolv.conf"
 # The guest reports this id in its ready event.
 printf '%s\n' "$digest" >"$stage/etc/orchengine-ci/image-id"
-stale_members="$(tar -tf "$tarball" | grep -E '^(\./)?etc/(hosts|hostname|resolv\.conf|orchengine-ci/image-id)$' || true)"
-if [ -n "$stale_members" ]; then
-    printf '%s\n' "$stale_members" | tar --delete -f "$tarball" -T -
-fi
-tar -rf "$tarball" -C "$stage" --owner=0 --group=0 \
-    etc/hosts etc/hostname etc/resolv.conf etc/orchengine-ci/image-id
+added="etc/hosts etc/hostname etc/resolv.conf etc/orchengine-ci/image-id"
+# shellcheck disable=SC2086 # a fixed list of names without spaces
+"$here/tar-without" "$tarball" "$scratch/kept.tar" $added
+tar -tf "$tarball" | sed 's|^\./||' | grep -vxF "$(printf '%s\n' $added)" >"$scratch/want.list"
+printf '%s\n' $added >>"$scratch/want.list"
+mv "$scratch/kept.tar" "$tarball"
+# shellcheck disable=SC2086
+tar -rf "$tarball" -C "$stage" --owner=0 --group=0 $added
+tar -tf "$tarball" | sed 's|^\./||' | cmp - "$scratch/want.list" \
+    || die "the root filesystem archive does not hold exactly the exported files plus ours"
 
 log "making root.ext4"
 payload="$(podman image inspect -f '{{.Size}}' "$rootfs_tag")"

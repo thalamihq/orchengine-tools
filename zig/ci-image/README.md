@@ -14,7 +14,7 @@ nice -n 10 ci-image/build ~/.cache/orchengine-ci/image ~/Projects/orchengine
 That is where `ci-run vm` looks by default; see [ci-run](../README.md#ci-run).
 The image is built from the checkout's `HEAD`, not from its working tree.
 
-Needs rootless podman, zig (the pinned version), git, e2fsprogs 1.47+
+Needs rootless podman, zig (the pinned version), git, python3, e2fsprogs 1.47+
 (`mke2fs -d` reads a tarball, `debugfs` checks the result) and GNU `mv` 9.5+
 (`--exchange`). It never uses root, and it checks every tool before it starts.
 
