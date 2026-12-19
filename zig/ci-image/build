@@ -40,7 +40,8 @@ for tool in podman zig git mke2fs e2fsck resize2fs dumpe2fs debugfs tar sha256su
     nice awk sed head tr cut sort cmp python3 mktemp flock date readlink dirname basename mv rm cp grep; do
     command -v "$tool" >/dev/null || die "$tool is required"
 done
-mv --help 2>&1 | grep -q -- '--exchange' || die "mv --exchange (coreutils 9.5+) is required"
+mv_help="$(mv --help 2>&1)"
+[[ "$mv_help" == *--exchange* ]] || die "mv --exchange (coreutils 9.5+) is required"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 zig_dir="$(dirname "$here")"
@@ -224,7 +225,8 @@ for file in /etc/hosts /etc/hostname /etc/orchengine-ci/image-id; do
     content="$(debugfs -R "cat $file" "$ext4" 2>/dev/null || true)"
     [ -n "$content" ] || die "$file is missing or empty in root.ext4"
 done
-debugfs -R 'cat /etc/hosts' "$ext4" 2>/dev/null | grep -q '^127\.0\.0\.1[[:space:]].*localhost' \
+hosts="$(debugfs -R 'cat /etc/hosts' "$ext4" 2>/dev/null || true)"
+grep -q '^127\.0\.0\.1[[:space:]].*localhost' <<<"$hosts" \
     || die "/etc/hosts in root.ext4 does not name localhost"
 
 log "extracting kernel and initrd"
