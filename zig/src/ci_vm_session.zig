@@ -731,7 +731,6 @@ test "a run is killed with its own kind when the disk runs low, and nothing may 
     fake_free_bytes = 100 << 20;
     const o = try runFakeKeeping(arena.allocator(), stubborn ++
         \\ready
-        \\sleep 30
         \\
     ++ survivor_marker, .{ .disk = .{ .path = "/state", .min_free_bytes = 1 << 30, .interval_ms = 20, .free_fn = fakeFree } });
     try std.testing.expectEqual(Kind.low_disk, o.outcome.result.kind);
