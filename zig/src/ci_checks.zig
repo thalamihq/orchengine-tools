@@ -34,23 +34,28 @@ pub const Check = struct {
     needs_git: bool = false,
 };
 
-const editor_build = "zig build -Dcpu=baseline -Deditor-assets=disk editor runtime workflow_module " ++
+const editor_build = "zig build -Dcpu=baseline -Deditor-assets=disk editor runtime workflow_module system_tests " ++
     "-Dmodule-root=customworkflows/workflows.zig bench-check --summary all";
 
 const generation = "./zig-out/bin/orchengine-editor check-generation " ++
     "--workflows customworkflows/definitions --committed customworkflows";
 
-// Each leg runs even when an earlier one failed, like the parallel legs of the
-// CI job, and the check fails if any leg did.
+// The legs run side by side, as in the CI job. Each runs whatever the others do,
+// its output is printed in one piece, and the check fails if any leg did.
 const system_tests =
-    "rc=0; " ++ generation ++ " || rc=1; " ++
     "editor=$PWD/zig-out/bin/orchengine-editor; " ++
     "runner=$PWD/zig-out/bin/orchengine-run; " ++
+    "harness=$PWD/zig-out/bin/orchengine-system-tests; " ++
     "module=$PWD/zig-out/workflow-module/bin/libworkflows.so; " ++
-    "node tests/e2e/editor-smoke.mjs \"$editor\" \"$runner\" || rc=1; " ++
-    "node tests/e2e/cli-payload.mjs \"$editor\" \"$runner\" \"$module\" || rc=1; " ++
-    "node tests/e2e/supervisor-acceptance.mjs \"$editor\" \"$runner\" \"$module\" || rc=1; " ++
-    "exit $rc";
+    "logs=$(mktemp -d) || exit 1; pids=(); names=(); rc=0; " ++
+    "leg() { local name=$1; shift; \"$@\" >\"$logs/$name\" 2>&1 & pids+=($!); names+=(\"$name\"); }; " ++
+    "leg generation " ++ generation ++ "; " ++
+    "leg editor-smoke \"$harness\" editor-smoke \"$editor\" \"$runner\"; " ++
+    "leg cli-payload \"$harness\" cli-payload \"$editor\" \"$runner\" \"$module\"; " ++
+    "leg supervisor-acceptance \"$harness\" supervisor-acceptance \"$editor\" \"$runner\" \"$module\"; " ++
+    "for i in \"${!pids[@]}\"; do " ++
+    "wait \"${pids[$i]}\" || { rc=1; echo \"${names[$i]} failed:\"; }; cat \"$logs/${names[$i]}\"; done; " ++
+    "rm -rf \"$logs\"; exit $rc";
 
 /// Starts a throwaway server as the unprivileged user, runs the Postgres leg of
 /// the suite against it on loopback, and always stops and deletes the server.
@@ -363,4 +368,36 @@ test "a workflow that could pin the tools ref twice, or elsewhere, has no ref" {
     try std.testing.expect(pinnedToolsRef("env:\n  ORCHENGINE_TOOLS_REF: \"" ++ sha ++ "'\n") == null);
     try std.testing.expect(pinnedToolsRef("env:\n  ORCHENGINE_TOOLS_REF: '\"" ++ sha ++ "\n") == null);
     try std.testing.expectEqualStrings(sha, pinnedToolsRef("# ORCHENGINE_TOOLS_REF: " ++ other ++ "\nenv:\n  ORCHENGINE_TOOLS_REF: '" ++ sha ++ "' # c\nx: ${{ env.ORCHENGINE_TOOLS_REF }}\ny: \"${ORCHENGINE_TOOLS_REF}-z\"\n").?);
+}
+
+test "every system test leg runs, and one that fails fails the check" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "zig-out/bin");
+    const stub = "#!/bin/sh\necho \"ran $1\"\n[ \"$1\" != \"$FAILING_LEG\" ]\n";
+    for ([_][]const u8{ "orchengine-editor", "orchengine-system-tests" }) |name| {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = try a.print("zig-out/bin/{s}", .{name}),
+            .data = stub,
+            .flags = .{ .permissions = .executable_file },
+        });
+    }
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    const legs = [_][]const u8{ "check-generation", "editor-smoke", "cli-payload", "supervisor-acceptance" };
+    for ([_][]const u8{"none"} ++ legs) |failing| {
+        try env.put("FAILING_LEG", failing);
+        const r = try std.process.run(a, io, .{
+            .argv = &.{ "bash", "-c", system_tests },
+            .cwd = .{ .dir = tmp.dir },
+            .environ_map = &env,
+        });
+        const want: u8 = if (mem.eql(u8, failing, "none")) 0 else 1;
+        try std.testing.expectEqual(want, r.term.exited);
+        for (legs) |leg| try std.testing.expect(mem.find(u8, r.stdout, try a.print("ran {s}\n", .{leg})) != null);
+    }
 }
