@@ -79,7 +79,7 @@ commit and image will be refused again.
   `ORCHENGINE_TOOLS_REF` in the commit's `.github/workflows/ci.yml`, or when
   either is missing; the message names both values. The root image has to carry
   what the checks run: `bash` (the checks run through `bash -c`), `git`, the Zig
-  version the commit pins, Bun or Node with npm, `orche` and the `ORCHENGINE_TOOLS`
+  version the commit pins, Bun, Node, `orche` and the `ORCHENGINE_TOOLS`
   directory for `orche check --release`. The image's staleness check also
   covers `frontend/package.json`, next to the lockfile.
   `ORCHENGINE_TOOLS_REF` counts only when the file has it exactly once, as a
