@@ -14,11 +14,16 @@ const sys = @import("ci_vm_sys.zig");
 
 pub const Error = error{ ToolFailed, TimedOut, TooMuchOutput, Interrupted, OutOfMemory };
 
-/// Environment for helper programs: the parent's PATH and nothing else that
-/// could change their behavior, with git's user and system configuration off.
+/// Debian and Ubuntu keep `mke2fs` in /usr/sbin and leave it out of an ordinary
+/// user's PATH, so these are searched after the caller's own directories.
+pub const admin_dirs = ":/usr/local/sbin:/usr/sbin:/sbin";
+
+/// Environment for helper programs: the parent's PATH plus `admin_dirs`, and
+/// nothing else that could change their behavior, with git's user and system
+/// configuration off.
 pub fn toolEnviron(arena: Allocator, parent: *const std.process.Environ.Map) !std.process.Environ.Map {
     var env = std.process.Environ.Map.init(arena);
-    if (parent.get("PATH")) |path| try env.put("PATH", path);
+    if (parent.get("PATH")) |path| try env.put("PATH", try arena.print("{s}{s}", .{ path, admin_dirs }));
     try env.put("LC_ALL", "C");
     try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
     try env.put("GIT_CONFIG_SYSTEM", "/dev/null");
@@ -220,6 +225,15 @@ pub fn failureText(arena: Allocator, name: []const u8, term: std.process.Child.T
 fn testTool(arena: Allocator, env: *std.process.Environ.Map) !Tool {
     try env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
     return .{ .io = std.testing.io, .arena = arena, .env = env };
+}
+
+test "helpers are searched for in the caller's PATH first, then in the admin directories" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parent = std.process.Environ.Map.init(arena.allocator());
+    try parent.put("PATH", "/home/u/bin:/usr/bin");
+    const env = try toolEnviron(arena.allocator(), &parent);
+    try std.testing.expectEqualStrings("/home/u/bin:/usr/bin:/usr/local/sbin:/usr/sbin:/sbin", env.get("PATH").?);
 }
 
 test "a helper that succeeds returns its output, and one that fails is an error" {

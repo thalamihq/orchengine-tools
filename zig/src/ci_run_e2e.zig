@@ -68,7 +68,9 @@ const Fixture = struct {
 
     fn init(self: *Fixture) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        errdefer self.arena.deinit();
         self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
         const a = self.arena.allocator();
         const io = std.testing.io;
         // The path is relative to the build root, which is where the tests run.
@@ -78,9 +80,11 @@ const Fixture = struct {
         try self.env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
         try self.env.put("GIT_CONFIG_GLOBAL", "/dev/null");
         try self.env.put("GIT_CONFIG_SYSTEM", "/dev/null");
+        // Looked up where `ci-run` itself looks, given the PATH above.
+        const helpers = try exec.toolEnviron(a, &self.env);
         for ([_][]const u8{ "git", "mke2fs", "debugfs", "setpriv", "nice", "taskset", "choom" }) |name| {
-            const r = std.process.run(a, io, .{ .argv = &.{ name, "--version" }, .environ_map = &self.env }) catch return error.SkipZigTest;
-            _ = r;
+            const r = try std.process.run(a, io, .{ .argv = &.{ "sh", "-c", "command -v \"$1\"", "sh", name }, .environ_map = &helpers });
+            if (!r.term.success()) return error.SkipZigTest;
         }
         self.base = try self.tmp.dir.realPathFileAlloc(io, ".", a);
         try self.tmp.dir.createDirPath(io, "image");

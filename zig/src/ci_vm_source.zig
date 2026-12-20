@@ -430,10 +430,9 @@ test "job.json carries the contract fields and no host-only ones" {
 }
 
 fn haveTool(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8) bool {
-    const flag = if (mem.eql(u8, name, "mke2fs")) "-V" else "--version";
-    const result = std.process.run(arena, io, .{ .argv = &.{ name, flag }, .environ_map = env }) catch return false;
-    if (!result.term.success()) return false;
-    return true;
+    // The shell looks in `env`'s PATH; spawning the tool here would use our own.
+    const result = std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", "command -v \"$1\"", "sh", name }, .environ_map = env }) catch return false;
+    return result.term.success();
 }
 
 test "a committed tree becomes an ext4 disk with job.json, without uncommitted files" {
@@ -490,7 +489,7 @@ test "a committed tree becomes an ext4 disk with job.json, without uncommitted f
 
 fn toolEnvironForTest(arena: Allocator) !std.process.Environ.Map {
     var env = std.process.Environ.Map.init(arena);
-    try env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try env.put("PATH", "/usr/local/bin:/usr/bin:/bin" ++ exec.admin_dirs);
     try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
     try env.put("GIT_CONFIG_SYSTEM", "/dev/null");
     return env;
@@ -737,10 +736,10 @@ test "a symlink stays a symlink: nothing is written through it, mke2fs and delet
     if (haveTool(a, io, &at.env, "mke2fs") and haveTool(a, io, &at.env, "debugfs")) {
         const disk = try a.print("{s}/job.ext4", .{at.base});
         try buildExt4(at.tool(), try a.print("{s}/stage", .{at.base}), disk, diskSizeBytes(tree.total_bytes, 2, tree.dirs, true), "job");
-        const r = try std.process.run(a, io, .{ .argv = &.{ "debugfs", "-R", "cat /src/link/secret.txt", disk }, .environ_map = &at.env });
-        try std.testing.expect(mem.find(u8, r.stdout, "host secret") == null);
-        const st = try std.process.run(a, io, .{ .argv = &.{ "debugfs", "-R", "stat /src/link", disk }, .environ_map = &at.env });
-        try std.testing.expect(mem.find(u8, st.stdout, "symlink") != null);
+        const content = try at.tool().capture(&.{ "debugfs", "-R", "cat /src/link/secret.txt", disk }, 4096);
+        try std.testing.expect(mem.find(u8, content, "host secret") == null);
+        const link_stat = try at.tool().capture(&.{ "debugfs", "-R", "stat /src/link", disk }, 4096);
+        try std.testing.expect(mem.find(u8, link_stat, "symlink") != null);
     }
 
     try at.tmp.dir.deleteTree(io, "stage");
