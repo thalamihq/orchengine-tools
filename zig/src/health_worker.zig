@@ -229,7 +229,7 @@ fn formatCrash(allocator: Allocator, crash: Crash, timestamp: i64, signal: u8) !
     const time = epoch.getDaySeconds();
     return allocator.print(
         "- PR worker terminated by signal {d} ({s}) at {d}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} UTC.\n" ++
-            "- See the [crash investigation](https://github.com/OrchEngine/orchengine-tools/issues/123) and the local journal for details.",
+            "- See the [crash investigation](https://github.com/thalamihq/orchengine-tools/issues/123) and the local journal for details.",
         .{
             signal,                                      if (mem.eql(u8, crash.EXIT_CODE, "dumped")) "core-dump exit" else "signal exit",
             epoch.getEpochDay().calculateYearDay().year, day.month.numeric(),
@@ -281,7 +281,7 @@ fn formatDiagnostics(allocator: Allocator, crash: Crash, timestamp: i64, signal:
     try writer.print(
         "\nCore metadata/backtrace, if retained (on the worker PC):\n" ++
             "coredumpctl --since=@{d} --until=@{d} info pr-worker\n" ++
-            "\nIssue: https://github.com/OrchEngine/orchengine-tools/issues/123\n",
+            "\nIssue: https://github.com/thalamihq/orchengine-tools/issues/123\n",
         .{ seconds - 5, seconds + 15 },
     );
     return out.toOwnedSlice();

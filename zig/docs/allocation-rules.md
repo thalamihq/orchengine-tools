@@ -1,6 +1,6 @@
 # Allocation, Ownership, and Capability Rules
 
-**Scope:** `OrchEngine/orchengine-tools`.
+**Scope:** `thalamihq/orchengine-tools`.
 
 Each rule is a statement, its reason, and its example, in that order. The rules are the contract;
 the examples show the shape they forbid and the shape they require. Rules are numbered in reading

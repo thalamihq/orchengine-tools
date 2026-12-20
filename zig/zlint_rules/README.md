@@ -86,5 +86,5 @@ path to check a different binary.
 
 - Per-file zlint rules: this directory.
 - Cross-file project rules: `zig/zdepends`.
-- zlint compatibility: `OrchEngine/zlint` fork.
+- zlint compatibility: `thalamihq/zlint` fork.
 - OrchEngine thresholds/allowlists: `orchengine-zig` configuration.

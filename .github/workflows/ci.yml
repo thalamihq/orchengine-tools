@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
-      - uses: OrchEngine/setup-zig@v1
+      - uses: thalamihq/setup-zig@v1
         with:
           version: 0.17.1
       - run: cd zig && zig fmt --check build.zig src/*.zig zlint_rules/*.zig
@@ -48,7 +48,7 @@ jobs:
           # The report diffs the PR against its base commit, which a depth-1
           # clone does not contain.
           fetch-depth: 0
-      - uses: OrchEngine/setup-zig@v1
+      - uses: thalamihq/setup-zig@v1
         with:
           version: 0.17.1
       - name: Build tooling

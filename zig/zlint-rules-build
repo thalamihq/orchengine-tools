@@ -14,7 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 if [ ! -f "$zlint_dir/build.zig" ]; then
     echo "zlint-rules-build: not a zlint checkout: $zlint_dir" >&2
-    echo "set ZLINT_DIR to an OrchEngine/zlint checkout" >&2
+    echo "set ZLINT_DIR to a thalamihq/zlint checkout" >&2
     exit 1
 fi
 
