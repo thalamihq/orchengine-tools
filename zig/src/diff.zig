@@ -234,6 +234,22 @@ pub const FileDiffStatus = enum {
     modified,
 };
 
+pub const FileDiffKind = enum {
+    added,
+    modified,
+    removed,
+};
+
+pub const FileDiffEntry = struct {
+    path: []const u8,
+    status: FileDiffKind,
+    base_source: ?[]const u8 = null,
+    head_source: ?[]const u8 = null,
+    added_lines: u32 = 0,
+    removed_lines: u32 = 0,
+    content_hash: u64 = 0,
+};
+
 pub const DiffReport = struct {
     base_label: []const u8,
     added_fns: std.ArrayList(FnRef) = .empty,
@@ -250,6 +266,7 @@ pub const DiffReport = struct {
     added_files: std.ArrayList([]const u8) = .empty,
     removed_files: std.ArrayList([]const u8) = .empty,
     modified_files: std.ArrayList([]const u8) = .empty,
+    file_diffs: std.ArrayList(FileDiffEntry) = .empty,
     added_file_edges: std.ArrayList(FileEdgeDiff) = .empty,
     removed_file_edges: std.ArrayList(FileEdgeDiff) = .empty,
     added_module_edges: std.ArrayList(ModuleEdgeDiff) = .empty,
@@ -579,6 +596,14 @@ pub fn compute(
     for (opts.extra_changed_files) |fl| {
         try changed_files.put(gpa, fl, {});
     }
+    for (head_model.files.items, 0..) |hf, idx| {
+        const label = head_model.fileLabel(@intCast(idx));
+        if (base_files.get(label)) |bi| {
+            if (!mem.eql(u8, base_model.files.items[bi].source, hf.source)) {
+                try changed_files.put(gpa, label, {});
+            }
+        }
+    }
 
     var it_cf = changed_files.keyIterator();
     while (it_cf.next()) |file_ptr| {
@@ -704,6 +729,8 @@ pub fn compute(
     mem.sort([]const u8, out.added_files.items, {}, lessStr);
     mem.sort([]const u8, out.removed_files.items, {}, lessStr);
     mem.sort([]const u8, out.modified_files.items, {}, lessStr);
+
+    try populateFileDiffs(gpa, base_model, &base_files, head_model, &head_files, &out);
 
     return out;
 }
@@ -1903,6 +1930,151 @@ fn populateStructCatalog(gpa: Gpa, head_model: *const Model, out: *DiffReport) !
     }
 }
 
+fn splitSourceLines(gpa: Gpa, src: []const u8) ![]const []const u8 {
+    if (src.len == 0) return &.{};
+    const trimmed = if (src[src.len - 1] == '\n') src[0 .. src.len - 1] else src;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = mem.splitScalar(u8, trimmed, '\n');
+    while (it.next()) |line| {
+        try lines.append(gpa, line);
+    }
+    return try lines.toOwnedSlice(gpa);
+}
+
+const LineDiffCounts = struct {
+    added: u32,
+    removed: u32,
+};
+
+fn countLineDiff(gpa: Gpa, base_src: []const u8, head_src: []const u8) !LineDiffCounts {
+    const base_lines = try splitSourceLines(gpa, base_src);
+    defer gpa.free(base_lines);
+    const head_lines = try splitSourceLines(gpa, head_src);
+    defer gpa.free(head_lines);
+
+    var prefix: usize = 0;
+    while (prefix < base_lines.len and prefix < head_lines.len and
+        mem.eql(u8, base_lines[prefix], head_lines[prefix])) : (prefix += 1)
+    {}
+
+    var base_end = base_lines.len;
+    var head_end = head_lines.len;
+    while (base_end > prefix and head_end > prefix and
+        mem.eql(u8, base_lines[base_end - 1], head_lines[head_end - 1]))
+    {
+        base_end -= 1;
+        head_end -= 1;
+    }
+
+    const a = base_lines[prefix..base_end];
+    const b = head_lines[prefix..head_end];
+    const m = a.len;
+    const n = b.len;
+    if (m == 0) return .{ .added = @intCast(n), .removed = 0 };
+    if (n == 0) return .{ .added = 0, .removed = @intCast(m) };
+
+    const max_d: usize = @min(m + n, 2000);
+    const v_len = 2 * max_d + 3;
+    const v = try gpa.alloc(isize, v_len);
+    defer gpa.free(v);
+    @memset(v, 0);
+    const offset: isize = @intCast(max_d + 1);
+
+    var d: usize = 0;
+    while (d <= max_d) : (d += 1) {
+        const di: isize = @intCast(d);
+        var k: isize = -di;
+        while (k <= di) : (k += 2) {
+            var x: isize = if (k == -di or (k != di and v[@intCast(offset + k - 1)] < v[@intCast(offset + k + 1)]))
+                v[@intCast(offset + k + 1)]
+            else
+                v[@intCast(offset + k - 1)] + 1;
+            var y: isize = x - k;
+            while (x < @as(isize, @intCast(m)) and y < @as(isize, @intCast(n)) and
+                mem.eql(u8, a[@intCast(x)], b[@intCast(y)]))
+            {
+                x += 1;
+                y += 1;
+            }
+            v[@intCast(offset + k)] = x;
+            if (x >= @as(isize, @intCast(m)) and y >= @as(isize, @intCast(n))) {
+                const added = (n + d - m) / 2;
+                const removed = (m + d - n) / 2;
+                return .{ .added = @intCast(added), .removed = @intCast(removed) };
+            }
+        }
+    }
+
+    return .{ .added = @intCast(n), .removed = @intCast(m) };
+}
+
+fn computeFileHash(status: FileDiffKind, base_src: ?[]const u8, head_src: ?[]const u8) u64 {
+    var h = std.hash.Wyhash.init(0x66696c6564696666);
+    h.update(@tagName(status));
+    h.update("\x00");
+    if (base_src) |b| h.update(b);
+    h.update("\x00");
+    if (head_src) |hd| h.update(hd);
+    return h.final();
+}
+
+fn populateFileDiffs(
+    gpa: Gpa,
+    base_model: *const Model,
+    base_files: *const std.StringHashMapUnmanaged(u32),
+    head_model: *const Model,
+    head_files: *const std.StringHashMapUnmanaged(u32),
+    out: *DiffReport,
+) !void {
+    for (out.added_files.items) |path| {
+        const head_src: ?[]const u8 = if (head_files.get(path)) |hi| head_model.files.items[hi].source else null;
+        const lines = if (head_src) |s| try splitSourceLines(gpa, s) else &.{};
+        defer if (head_src != null) gpa.free(lines);
+        try out.file_diffs.append(gpa, .{
+            .path = path,
+            .status = .added,
+            .base_source = null,
+            .head_source = head_src,
+            .added_lines = @intCast(lines.len),
+            .removed_lines = 0,
+            .content_hash = computeFileHash(.added, null, head_src),
+        });
+    }
+    for (out.modified_files.items) |path| {
+        const base_src: ?[]const u8 = if (base_files.get(path)) |bi| base_model.files.items[bi].source else null;
+        const head_src: ?[]const u8 = if (head_files.get(path)) |hi| head_model.files.items[hi].source else null;
+        const counts = try countLineDiff(gpa, base_src orelse "", head_src orelse "");
+        try out.file_diffs.append(gpa, .{
+            .path = path,
+            .status = .modified,
+            .base_source = base_src,
+            .head_source = head_src,
+            .added_lines = counts.added,
+            .removed_lines = counts.removed,
+            .content_hash = computeFileHash(.modified, base_src, head_src),
+        });
+    }
+    for (out.removed_files.items) |path| {
+        const base_src: ?[]const u8 = if (base_files.get(path)) |bi| base_model.files.items[bi].source else null;
+        const lines = if (base_src) |s| try splitSourceLines(gpa, s) else &.{};
+        defer if (base_src != null) gpa.free(lines);
+        try out.file_diffs.append(gpa, .{
+            .path = path,
+            .status = .removed,
+            .base_source = base_src,
+            .head_source = null,
+            .added_lines = 0,
+            .removed_lines = @intCast(lines.len),
+            .content_hash = computeFileHash(.removed, base_src, null),
+        });
+    }
+    mem.sort(FileDiffEntry, out.file_diffs.items, {}, struct {
+        fn less(_: void, a: FileDiffEntry, b: FileDiffEntry) bool {
+            return mem.order(u8, a.path, b.path) == .lt;
+        }
+    }.less);
+}
+
 fn lessStr(_: void, a: []const u8, b: []const u8) bool {
     return mem.order(u8, a, b) == .lt;
 }
@@ -2538,4 +2710,46 @@ test "diff reports removing A.init while B.init remains and keeps their call edg
     try std.testing.expectEqualStrings("src/a.zig::main", d.removed_calls.items[0].caller_id);
     try std.testing.expectEqualStrings("src/a.zig::A.init", d.removed_calls.items[0].callee_id);
     try std.testing.expectEqual(@as(usize, 0), d.added_calls.items.len);
+}
+
+test "diff populates file_diffs for added, modified, and removed files with exact line counts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var base = Model{ .gpa = alloc, .root = ".", .title = "base", .settings = .{} };
+    var head = Model{ .gpa = alloc, .root = ".", .title = "head", .settings = .{} };
+
+    try base.files.append(alloc, .{ .path = "src/keep.zig", .dir = "src", .source = "const a = 1;\n" });
+    try base.files.append(alloc, .{ .path = "src/mod.zig", .dir = "src", .source = "const a = 1;\nconst b = 2;\nconst c = 3;\n" });
+    try base.files.append(alloc, .{ .path = "src/old.zig", .dir = "src", .source = "const old1 = 1;\nconst old2 = 2;\n" });
+
+    try head.files.append(alloc, .{ .path = "src/add.zig", .dir = "src", .source = "const n1 = 1;\nconst n2 = 2;\nconst n3 = 3;\n" });
+    try head.files.append(alloc, .{ .path = "src/keep.zig", .dir = "src", .source = "const a = 1;\n" });
+    try head.files.append(alloc, .{ .path = "src/mod.zig", .dir = "src", .source = "const a = 1;\nconst b = 20;\nconst b2 = 21;\nconst c = 3;\n" });
+
+    const base_h = try graph.build(&base);
+    const head_h = try graph.build(&head);
+    const d = try compute(alloc, &base, &base_h, &head, &head_h, "main", .{});
+
+    try std.testing.expectEqual(@as(usize, 3), d.file_diffs.items.len);
+
+    // Sorted alphabetically by path: add.zig, mod.zig, old.zig (keep.zig is unchanged).
+    try std.testing.expectEqualStrings("src/add.zig", d.file_diffs.items[0].path);
+    try std.testing.expectEqual(FileDiffKind.added, d.file_diffs.items[0].status);
+    try std.testing.expectEqual(@as(u32, 3), d.file_diffs.items[0].added_lines);
+    try std.testing.expectEqual(@as(u32, 0), d.file_diffs.items[0].removed_lines);
+    try std.testing.expect(d.file_diffs.items[0].base_source == null);
+    try std.testing.expectEqualStrings("const n1 = 1;\nconst n2 = 2;\nconst n3 = 3;\n", d.file_diffs.items[0].head_source.?);
+
+    try std.testing.expectEqualStrings("src/mod.zig", d.file_diffs.items[1].path);
+    try std.testing.expectEqual(FileDiffKind.modified, d.file_diffs.items[1].status);
+    try std.testing.expectEqual(@as(u32, 2), d.file_diffs.items[1].added_lines);
+    try std.testing.expectEqual(@as(u32, 1), d.file_diffs.items[1].removed_lines);
+
+    try std.testing.expectEqualStrings("src/old.zig", d.file_diffs.items[2].path);
+    try std.testing.expectEqual(FileDiffKind.removed, d.file_diffs.items[2].status);
+    try std.testing.expectEqual(@as(u32, 0), d.file_diffs.items[2].added_lines);
+    try std.testing.expectEqual(@as(u32, 2), d.file_diffs.items[2].removed_lines);
+    try std.testing.expect(d.file_diffs.items[2].head_source == null);
 }
