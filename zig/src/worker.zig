@@ -258,24 +258,71 @@ fn syncOnce(client: *std.http.Client, config: Config, init: std.process.Init) !v
 // ---------------------------------------------------------------------------
 // HTTP
 
+const RequestOptions = struct {
+    headers: std.http.Client.Request.Headers = .{},
+    extra_headers: []const std.http.Header = &.{},
+    payload: ?[]const u8 = null,
+    redirect_behavior: std.http.Client.Request.RedirectBehavior = .not_allowed,
+};
+
+fn sendRequest(ctx: Ctx, method: std.http.Method, url: []const u8, options: RequestOptions) !Reply {
+    const uri = try std.Uri.parse(url);
+    var req = try ctx.http.request(method, uri, .{
+        .redirect_behavior = options.redirect_behavior,
+        .headers = options.headers,
+        .extra_headers = options.extra_headers,
+    });
+    defer req.deinit();
+    if (options.payload) |payload| {
+        req.transfer_encoding = .{ .content_length = payload.len };
+        var body = try req.sendBodyUnflushed(&.{});
+        try body.writer.writeAll(payload);
+        try body.end();
+        try req.connection.?.flush();
+    } else {
+        try req.sendBodiless();
+    }
+    const redirect_buffer: []u8 = if (req.redirect_behavior == .unhandled) &.{} else try ctx.allocator.alloc(u8, 8 * 1024);
+    defer if (req.redirect_behavior != .unhandled) ctx.allocator.free(redirect_buffer);
+    var response = try req.receiveHead(redirect_buffer);
+    var out: std.Io.Writer.Allocating = .init(ctx.allocator);
+    try readResponseBody(ctx, &response, &out);
+    return .{ .status = @backingInt(response.head.status), .body = out.written() };
+}
+
+/// Avoid `http.Client.fetch`, which unwraps `response.bodyErr().?` on
+/// `error.ReadFailed`. Fixed-length transport failures and decompressor
+/// errors leave `body_err` null, so that unwrap aborts the worker.
+fn readResponseBody(ctx: Ctx, response: *std.http.Client.Response, out: *std.Io.Writer.Allocating) !void {
+    const encoding = response.head.content_encoding;
+    const decompress_buffer = try ctx.allocator.alloc(u8, switch (encoding) {
+        .zstd => std.compress.zstd.default_window_len,
+        .deflate, .gzip => std.compress.flate.max_window_len,
+        .compress => return error.UnsupportedCompressionMethod,
+        .identity => 0,
+    });
+    defer ctx.allocator.free(decompress_buffer);
+    // SAFETY: readerDecompressing fully initializes this storage before any read.
+    var decompress: std.http.Decompress = undefined;
+    var transfer_buffer: [64]u8 = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    _ = reader.streamRemaining(&out.writer) catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr() orelse error.HttpBodyReadFailed,
+        else => |e| return e,
+    };
+}
+
 fn request(
     ctx: Ctx,
     method: std.http.Method,
     url: []const u8,
     headers: []const std.http.Header,
     payload: ?[]const u8,
-    redirect_behavior: ?std.http.Client.Request.RedirectBehavior,
 ) !Reply {
-    var out: std.Io.Writer.Allocating = .init(ctx.allocator);
-    const result = try ctx.http.fetch(.{
-        .location = .{ .url = url },
-        .method = method,
-        .redirect_behavior = redirect_behavior,
+    return sendRequest(ctx, method, url, .{
         .extra_headers = headers,
         .payload = payload,
-        .response_writer = &out.writer,
     });
-    return .{ .status = @backingInt(result.status), .body = out.written() };
 }
 
 fn githubGet(ctx: Ctx, token: []const u8, url: []const u8) !Reply {
@@ -291,7 +338,7 @@ fn githubGet(ctx: Ctx, token: []const u8, url: []const u8) !Reply {
         .{ .name = "Accept", .value = "application/vnd.github+json" },
         .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
         .{ .name = "User-Agent", .value = "orchengine-tools" },
-    }, null, .not_allowed);
+    }, null);
     if (reply.status < 200 or reply.status >= 300) return error.GithubHttpStatus;
     return reply;
 }
@@ -302,24 +349,15 @@ fn githubGet(ctx: Ctx, token: []const u8, url: []const u8) !Reply {
 fn githubWrite(ctx: Ctx, token: []const u8, method: std.http.Method, url: []const u8, payload: []const u8) !Reply {
     if (token.len == 0) return error.MissingToken;
     const authorization = try mem.concat(ctx.allocator, u8, &.{ "Bearer ", token });
-    var out: std.Io.Writer.Allocating = .init(ctx.allocator);
-    const result = try ctx.http.fetch(.{
-        .location = .{ .url = url },
-        .method = method,
-        .redirect_behavior = .not_allowed,
-        .extra_headers = &.{
-            .{ .name = "Authorization", .value = authorization },
-            .{ .name = "Accept", .value = "application/vnd.github+json" },
-            .{ .name = "Content-Type", .value = "application/json" },
-            .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
-            .{ .name = "User-Agent", .value = "orchengine-tools" },
-        },
-        .payload = payload,
-        .response_writer = &out.writer,
-    });
-    const status: u16 = @backingInt(result.status);
-    if (status < 200 or status >= 300) return error.GithubHttpStatus;
-    return .{ .status = status, .body = out.written() };
+    const reply = try request(ctx, method, url, &.{
+        .{ .name = "Authorization", .value = authorization },
+        .{ .name = "Accept", .value = "application/vnd.github+json" },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
+        .{ .name = "User-Agent", .value = "orchengine-tools" },
+    }, payload);
+    if (reply.status < 200 or reply.status >= 300) return error.GithubHttpStatus;
+    return reply;
 }
 
 /// A signed job-log redirect target may be followed only over HTTPS, with
@@ -373,41 +411,25 @@ fn fetchJobLogText(ctx: Ctx, token: []const u8, url: []const u8, allow_http_redi
         const location = response.head.location orelse return error.PreviewLogRedirectMissing;
         const target = try ctx.allocator.dupe(u8, location);
         if (!isSafeSignedLogRedirect(target, allow_http_redirect)) return error.PreviewLogRedirectUnsafe;
-        var out: std.Io.Writer.Allocating = .init(ctx.allocator);
-        const result = try ctx.http.fetch(.{
-            .location = .{ .url = target },
-            .method = .GET,
-            .redirect_behavior = .not_allowed,
+        const reply = try sendRequest(ctx, .GET, target, .{
             // Omit the default User-Agent too: std.http also emits the
             // extra one below, and the blob host rejects duplicate
             // User-Agent headers with a 400.
             .headers = .{ .authorization = .omit, .user_agent = .omit },
             .extra_headers = &.{.{ .name = "User-Agent", .value = "orchengine-tools" }},
-            .response_writer = &out.writer,
         });
-        if (@backingInt(result.status) != 200) {
-            std.log.warn("signed job log fetch failed with HTTP status {d}", .{@backingInt(result.status)});
+        if (reply.status != 200) {
+            std.log.warn("signed job log fetch failed with HTTP status {d}", .{reply.status});
             return error.GithubHttpStatus;
         }
-        return out.written();
+        return reply.body;
     }
     if (status != 200) {
         std.log.warn("job log fetch failed with HTTP status {d}", .{status});
         return error.GithubHttpStatus;
     }
-    const encoding = response.head.content_encoding;
-    const decompress_buffer = try ctx.allocator.alloc(u8, switch (encoding) {
-        .zstd => std.compress.zstd.default_window_len,
-        .deflate, .gzip => std.compress.flate.max_window_len,
-        .compress => return error.UnsupportedCompressionMethod,
-        .identity => 0,
-    });
-    // SAFETY: readerDecompressing fully initializes this storage before any read.
-    var decompress: std.http.Decompress = undefined;
-    var transfer_buffer: [4096]u8 = @splat(0);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    _ = try reader.streamRemaining(&out.writer);
+    try readResponseBody(ctx, &response, &out);
     return out.written();
 }
 
@@ -431,7 +453,7 @@ fn zulipCall(
     const reply = try request(ctx, method, url, &.{
         .{ .name = "Authorization", .value = authorization },
         .{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" },
-    }, body, null);
+    }, body);
     if (reply.status != 200) return error.ZulipHttpStatus;
     const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, reply.body, .{}) catch
         return error.ZulipInvalidJson;
@@ -1743,4 +1765,53 @@ test "job log fetch sends auth only to the API hop, never the blob host" {
     try std.testing.expect(mem.find(u8, first, "Authorization: Bearer mock-token-123") != null);
     try std.testing.expect(mem.find(u8, second, "Authorization") == null);
     try std.testing.expect(mem.find(u8, second, "mock-token-123") == null);
+}
+
+const MockBrokenBodyServer = struct {
+    server: std.Io.net.Server,
+    response: []const u8,
+    request_buf: [4096]u8 = @splat(0),
+    request_len: usize = 0,
+};
+
+fn mockBrokenBodyServe(mock: *MockBrokenBodyServer) void {
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var stream = mock.server.accept(io) catch return;
+    defer stream.close(io);
+    mock.request_len = mockReadRequest(io, stream, &mock.request_buf);
+    var writer = stream.writer(io, &.{});
+    writer.interface.writeAll(mock.response) catch return;
+    writer.interface.flush() catch return;
+}
+
+test "a body read failure without body_err returns an error instead of panicking" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    // Invalid gzip makes the decompressor return error.ReadFailed while the
+    // HTTP reader leaves body_err null, which used to abort Client.fetch.
+    const response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\nxxxx";
+    var mock: MockBrokenBodyServer = .{ .server = server, .response = response };
+    var thread = try std.Thread.spawn(.{}, mockBrokenBodyServe, .{&mock});
+    var joined = false;
+    defer if (!joined) thread.join();
+
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+    const ctx = Ctx{ .allocator = allocator, .http = &client };
+    const url = try allocator.print("http://127.0.0.1:{d}/broken-body", .{port});
+    try std.testing.expectError(error.HttpBodyReadFailed, request(ctx, .GET, url, &.{}, null));
+
+    thread.join();
+    joined = true;
+    try std.testing.expect(mock.request_len > 0);
 }
