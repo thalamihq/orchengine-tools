@@ -62,6 +62,9 @@
     const fileCollapsed = Object.create(null);
     const fileRendered = Object.create(null);
     const fileLoading = Object.create(null);
+    const fileDiffExpansion = Object.create(null);
+    const FILE_DIFF_CONTEXT = 3;
+    const FILE_EXPAND_STEP = 20;
     let fileObserver = null;
     let selectedId = null;
     let activeEdge = null; // { caller, callee }
@@ -873,22 +876,167 @@
         });
     }
 
+    function buildDiffLineRow(entry, startLine) {
+        const row = el("div", "code-line" + (entry.op === "+" ? " diff-add" : entry.op === "-" ? " diff-del" : ""));
+        row.appendChild(el("span", "gutter", entry.baseNo ? String(startLine.base + entry.baseNo - 1) : ""));
+        row.appendChild(el("span", "gutter", entry.headNo ? String(startLine.head + entry.headNo - 1) : ""));
+        row.appendChild(el("span", "diff-sign", entry.op));
+        const code = el("span", "code-text");
+        code.appendChild(highlightZigLine(entry.text !== undefined ? entry.text : entry));
+        row.appendChild(code);
+        return row;
+    }
+
     function renderCodeBlock(container, lines, startLine, mode) {
         const pre = el("div", "code-view");
         lines.forEach(function (entry, idx) {
-            const row = el("div", "code-line" + (entry.op === "+" ? " diff-add" : entry.op === "-" ? " diff-del" : ""));
             if (mode === "diff") {
-                row.appendChild(el("span", "gutter", entry.baseNo ? String(startLine.base + entry.baseNo - 1) : ""));
-                row.appendChild(el("span", "gutter", entry.headNo ? String(startLine.head + entry.headNo - 1) : ""));
-                row.appendChild(el("span", "diff-sign", entry.op));
-            } else {
-                row.appendChild(el("span", "gutter", String(startLine + idx)));
+                pre.appendChild(buildDiffLineRow(entry, startLine));
+                return;
             }
+            const row = el("div", "code-line");
+            row.appendChild(el("span", "gutter", String(startLine + idx)));
             const code = el("span", "code-text");
             code.appendChild(highlightZigLine(entry.text !== undefined ? entry.text : entry));
             row.appendChild(code);
             pre.appendChild(row);
         });
+        container.appendChild(pre);
+    }
+
+    // Split a full-file diff into visible rows and collapsed unchanged gaps.
+    function buildFileDiffSegments(ops) {
+        const keep = new Uint8Array(ops.length);
+        let hasChange = false;
+        for (let i = 0; i < ops.length; i++) {
+            if (ops[i].op === " ") continue;
+            hasChange = true;
+            const from = Math.max(0, i - FILE_DIFF_CONTEXT);
+            const to = Math.min(ops.length - 1, i + FILE_DIFF_CONTEXT);
+            for (let j = from; j <= to; j++) keep[j] = 1;
+        }
+        if (!hasChange) keep.fill(1);
+        const segments = [];
+        let gapIndex = 0;
+        let i = 0;
+        while (i < ops.length) {
+            if (keep[i]) {
+                segments.push({ type: "row", idx: i });
+                i++;
+                continue;
+            }
+            const start = i;
+            while (i < ops.length && !keep[i]) i++;
+            segments.push({ type: "gap", start: start, end: i, index: gapIndex++ });
+        }
+        return segments;
+    }
+
+    function renderFileDiff(container, ops, startLine, file) {
+        const pre = el("div", "code-view");
+        const segments = buildFileDiffSegments(ops);
+        const stateKey = file ? file.path + ":" + file.hash : "__file__";
+        let gapStates = fileDiffExpansion[stateKey];
+        if (!gapStates) {
+            gapStates = Object.create(null);
+            fileDiffExpansion[stateKey] = gapStates;
+        }
+
+        function render() {
+            pre.textContent = "";
+            segments.forEach(function (seg) {
+                if (seg.type === "row") {
+                    pre.appendChild(buildDiffLineRow(ops[seg.idx], startLine));
+                } else {
+                    renderGap(seg);
+                }
+            });
+        }
+
+        function renderGap(seg) {
+            const gapLen = seg.end - seg.start;
+            let st = gapStates[seg.index];
+            if (!st) {
+                st = { down: 0, up: 0 };
+                gapStates[seg.index] = st;
+            }
+            const down = Math.max(0, Math.min(gapLen, st.down || 0));
+            const up = Math.max(0, Math.min(gapLen - down, st.up || 0));
+            st.down = down;
+            st.up = up;
+
+            for (let i = seg.start; i < seg.start + down; i++) {
+                pre.appendChild(buildDiffLineRow(ops[i], startLine));
+            }
+            const hiddenStart = seg.start + down;
+            const hiddenEnd = seg.end - up;
+            if (hiddenEnd > hiddenStart) {
+                pre.appendChild(renderGapExpander(seg, hiddenEnd - hiddenStart, st));
+            }
+            for (let i = seg.end - up; i < seg.end; i++) {
+                pre.appendChild(buildDiffLineRow(ops[i], startLine));
+            }
+        }
+
+        function renderGapExpander(seg, remaining, st) {
+            const gapLen = seg.end - seg.start;
+            const bar = el("div", "diff-expand");
+            const inner = el("div", "diff-expand-inner");
+            const canExpandDown = seg.start > 0;
+            const canExpandUp = seg.end < ops.length;
+            const step = Math.min(FILE_EXPAND_STEP, remaining);
+            const lineWord = step === 1 ? "line" : "lines";
+
+            if (canExpandDown) {
+                const btn = el("button", "diff-expand-btn");
+                btn.type = "button";
+                btn.title = "Show " + step + " more unchanged " + lineWord + " below";
+                btn.appendChild(el("span", "diff-expand-chev", "▾"));
+                btn.appendChild(document.createTextNode("Expand down"));
+                btn.addEventListener("click", function () {
+                    if (remaining <= FILE_EXPAND_STEP) {
+                        st.down = gapLen - st.up;
+                    } else {
+                        st.down += FILE_EXPAND_STEP;
+                    }
+                    render();
+                });
+                inner.appendChild(btn);
+            }
+
+            inner.appendChild(el("span", "diff-expand-count", remaining + " unchanged line" + (remaining === 1 ? "" : "s") + " hidden"));
+
+            if (canExpandUp) {
+                const btn = el("button", "diff-expand-btn");
+                btn.type = "button";
+                btn.title = "Show " + step + " more unchanged " + lineWord + " above";
+                btn.appendChild(el("span", "diff-expand-chev", "▴"));
+                btn.appendChild(document.createTextNode("Expand up"));
+                btn.addEventListener("click", function () {
+                    if (remaining <= FILE_EXPAND_STEP) {
+                        st.up = gapLen - st.down;
+                    } else {
+                        st.up += FILE_EXPAND_STEP;
+                    }
+                    render();
+                });
+                inner.appendChild(btn);
+            }
+
+            const allBtn = el("button", "diff-expand-all", "Expand all");
+            allBtn.type = "button";
+            allBtn.title = "Show all " + remaining + " hidden unchanged line" + (remaining === 1 ? "" : "s");
+            allBtn.addEventListener("click", function () {
+                st.down = gapLen;
+                st.up = 0;
+                render();
+            });
+            inner.appendChild(allBtn);
+            bar.appendChild(inner);
+            return bar;
+        }
+
+        render();
         container.appendChild(pre);
     }
 
@@ -1398,7 +1546,7 @@
                 body.appendChild(el("div", "file-card-msg", "Empty file."));
             } else {
                 const ops = computeLineDiff(baseLines, headLines);
-                renderCodeBlock(body, ops, { base: 1, head: 1 }, "diff");
+                renderFileDiff(body, ops, { base: 1, head: 1 }, file);
             }
             fileRendered[file.path] = true;
         }).catch(function (err) {

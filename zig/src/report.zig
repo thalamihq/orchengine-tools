@@ -1163,6 +1163,14 @@ fn writeHtml(
         \\.file-card-body{overflow-x:auto;background:#fff;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
         \\.file-card.collapsed .file-card-body{display:none}
         \\.file-card-msg{padding:14px 16px;font-family:Helvetica,Arial,sans-serif;font-size:12px;color:var(--muted)}
+        \\.diff-expand{display:flex;align-items:center;justify-content:flex-start;padding:4px 0;background:#f6f8fa;border-top:1px solid #d0d7de;border-bottom:1px solid #d0d7de;color:#57606a;font:11px/1.4 Helvetica,Arial,sans-serif;white-space:normal}
+        \\.diff-expand-inner{position:sticky;left:0;display:inline-flex;align-items:center;gap:10px;padding:0 14px}
+        \\.diff-expand-btn{display:inline-flex;align-items:center;gap:4px;border:0;background:transparent;color:#0969da;cursor:pointer;font-family:inherit;font-size:11px;font-weight:600;padding:2px 6px;border-radius:4px}
+        \\.diff-expand-btn:hover{background:#ddf4ff}
+        \\.diff-expand-chev{font-size:10px;line-height:1;display:inline-block}
+        \\.diff-expand-count{color:#57606a;font-size:11px}
+        \\.diff-expand-all{border:0;background:transparent;color:#57606a;cursor:pointer;font-family:inherit;font-size:11px;padding:2px 6px;border-radius:4px;text-decoration:underline dotted}
+        \\.diff-expand-all:hover{background:#eaeef2;color:#24292f}
         \\@media(max-width:960px){.ws-split{grid-template-columns:1fr;height:auto}.ws-divider{display:none}.ws-left{max-height:42vh}.ws-right{min-height:480px}.files-ws{grid-template-columns:1fr}.files-sidebar{position:static;max-height:36vh}}
     );
     try w.writeAll("</style></head><body");
@@ -2639,7 +2647,7 @@ fn writeDiffSection(
     }
     try w.writeAll("</div>\n");
 
-    // Files tab panel (default active, GitHub-style file tree + stacked complete file diffs).
+    // Files tab panel (default active, GitHub-style file tree + stacked complete file diffs with collapsed unchanged context).
     try w.writeAll("<div class=\"ws-panel active\" data-ws-panel=\"files\">\n");
     try w.writeAll("<div class=\"files-ws\">\n");
     try w.writeAll("<aside class=\"files-sidebar\">\n");
@@ -2995,4 +3003,7 @@ test "diff report renders Files tab first and active with complete file payload"
     // Complete unchanged lines are preserved in the inline file chunk.
     try std.testing.expect(mem.find(u8, html, "// untouched header comment") != null);
     try std.testing.expect(mem.find(u8, html, "// untouched footer comment") != null);
+    // The Files tab renders only diff context initially and exposes expand controls for hidden lines.
+    try std.testing.expect(mem.find(u8, html, ".diff-expand{") != null);
+    try std.testing.expect(mem.find(u8, html, "renderFileDiff(body, ops") != null);
 }
