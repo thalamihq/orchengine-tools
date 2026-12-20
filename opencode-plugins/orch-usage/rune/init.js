@@ -397,35 +397,72 @@ module.exports = plugin.defineWindow((ctx) => {
         return kids;
     }
 
-    /** @param {any} view */
-    function allowanceKids(view) {
+    /** @type {Record<string, boolean>} */
+    const expanded = {};
+    /** @param {string} text */
+    function detail(text) {
+        return ui.text(text, { size: 12, color: "text-base", opacity: 0.82, w: "full", wrap: true });
+    }
+
+    /** @param {string} title @param {string} value @param {string} [subtitle] @param {boolean} [low] */
+    function item(title, value, subtitle, low) {
+        const line = ui.row({ gap: 12, w: "full" }, [
+            ui.text(title, { size: 13, grow: 1, minW: 0, truncate: true, help: title }),
+            ui.text(value, { size: 13, weight: "semibold", tabular: true, shrink: false,
+                color: low ? "status-danger" : "text-strong" }),
+        ]);
+        return ui.col({ w: "full", gap: 3 }, subtitle ? [line, detail(subtitle)] : [line]);
+    }
+
+    /** @param {string} title @param {UiNode[]} rows */
+    function section(title, rows) {
+        return ui.col({ gap: 10, pad: 13, radius: 10, w: "full", fill: "surface-1", shrink: false }, [
+            ui.text(title, { size: 14, weight: "semibold", color: "text-strong", w: "full", wrap: true }),
+            ...rows,
+        ]);
+    }
+
+    /** @param {any} view @param {boolean} narrow */
+    function allowanceKids(view, narrow) {
         const kids = [];
         if (!allowance) {
             kids.push(ui.text(allowanceFetching ? "Loading allowance…" : "No allowance data loaded yet.", { size: 12 }));
             return kids;
         }
         if (allowanceFetching) kids.push(ui.text("Loading allowance…", { color: "text-weak", size: 12 }));
-        if (allowance.error) kids.push(ui.text(allowance.error, { color: "status-danger", size: 12 }));
+        if (allowance.error) kids.push(ui.text(allowance.error, { color: "status-danger", size: 12, w: "full", wrap: true }));
         const report = allowance.report;
         if (!report) return kids;
-        kids.push(ui.text("Computed " + agoText(report.generated_at_ms), { color: "text-weak", size: 12 }));
+        kids.push(detail("Computed " + agoText(report.generated_at_ms)));
         if (!report.pools.length) {
             kids.push(ui.text("No allowance data yet: it needs a few quota samples.", { size: 12 }));
         }
         // Every figure and sentence below is the server's, drawn as given.
-        report.pools.forEach((pool) => {
-            const groupKids = [ui.text(pool.label, { size: 13, weight: "semibold" })];
-            if (pool.summary_text) groupKids.push(ui.text(pool.summary_text, { color: "text-weak", size: 12 }));
-            if (pool.note) groupKids.push(ui.text(pool.note, { color: "text-weak", size: 12 }));
+        const pools = report.pools.slice().sort((a, b) => Number(!!b.models.length) - Number(!!a.models.length));
+        pools.forEach((pool) => {
+            const groupKids = [];
+            if (pool.summary_text) groupKids.push(detail(pool.summary_text));
             (pool.models || []).forEach((m) => {
-                groupKids.push(ui.row({ gap: 8, w: "full" }, [
-                    ui.text(m.model_id, { size: 12 }),
-                    ui.text(m.value_text, { size: 12, weight: "semibold" }),
-                    ui.text(m.confidence + " confidence · " + m.samples + " samples", { color: "text-weak", size: 12 }),
-                ]));
+                const confidence = m.confidence + " confidence · " + m.samples + (m.samples === 1 ? " sample" : " samples");
+                groupKids.push(narrow || m.value_text.length > 36
+                    ? ui.col({ w: "full", gap: 3 }, [
+                        ui.text(m.model_id, { size: 13, w: "full", wrap: true }),
+                        ui.text(m.value_text, { size: 13, weight: "semibold", w: "full", wrap: true }),
+                        detail(confidence),
+                    ])
+                    : item(m.model_id, m.value_text, confidence));
             });
-            if (pool.unattributed_text) groupKids.push(ui.text(pool.unattributed_text, { color: "text-weak", size: 12 }));
-            kids.push(ui.col({ gap: 4, w: "full" }, groupKids));
+            if (pool.unattributed_text) groupKids.push(detail(pool.unattributed_text));
+            if (pool.note) {
+                const long = pool.models.length > 0 && pool.note.length > 100;
+                if (long) groupKids.push(ui.button({
+                    text: expanded[pool.id] ? "Hide details" : "Calculation details",
+                    variant: "ghost", size: "small",
+                    onPress: view.Handler(() => { expanded[pool.id] = !expanded[pool.id]; changed.Fire(); }),
+                }));
+                if (!long || expanded[pool.id]) groupKids.push(detail(pool.note));
+            }
+            kids.push(section(pool.label, groupKids));
         });
         return kids;
     }
@@ -434,89 +471,70 @@ module.exports = plugin.defineWindow((ctx) => {
     function reviewKids(view) {
         const kids = [];
         const picker = REVIEW_RANGES.map((r) => ui.button({
-            text: (r.key === reviewRange ? "● " : "") + r.title,
+            text: r.title, variant: r.key === reviewRange ? "neutral" : "ghost", pressed: r.key === reviewRange,
             size: "small",
             onPress: view.Handler(() => { reviewRange = r.key; changed.Fire(); }),
         }));
-        kids.push(ui.row({ gap: 8, w: "full" }, picker));
+        kids.push(ui.row({ gap: 4, w: "full", wrap: true }, picker));
         const have = reviews[reviewRange];
         if (!have) {
             kids.push(ui.text(reviewFetching ? "Building the review…" : "No review loaded yet.", { size: 12 }));
             return kids;
         }
         if (reviewFetching) kids.push(ui.text("Building the review…", { color: "text-weak", size: 12 }));
-        if (have.error) kids.push(ui.text(have.error, { color: "status-danger", size: 12 }));
+        if (have.error) kids.push(ui.text(have.error, { color: "status-danger", size: 12, w: "full", wrap: true }));
         const report = have.report;
         if (!report) return kids;
-        /** @type {UiTextProps} */
-        const weak = { color: "text-weak", size: 12 };
-        kids.push(ui.text(report.day + " (" + report.timezone + ")", { size: 13, weight: "semibold" }));
-        (report.notes || []).forEach((n) => kids.push(ui.text("⚠ " + n, { color: "status-warning", size: 12 })));
-        // Every text below is the server's, drawn as given.
-        if (report.quota.length) {
-            const group = [ui.text("Quota", { size: 13, weight: "semibold" })];
-            report.quota.forEach((q) => {
-                group.push(ui.row({ gap: 8, w: "full" }, [
-                    ui.text(q.account ? q.label + " · " + q.account : q.label, { size: 12 }),
-                    ui.text(q.value_text + (q.low ? " ⚠" : ""), { size: 12, weight: "semibold", color: q.low ? "status-danger" : undefined }),
-                    ui.text(q.detail_text || "", weak),
-                ]));
-            });
-            kids.push(ui.col({ gap: 4, w: "full" }, group));
-        }
+        kids.push(detail(report.day + " (" + report.timezone + ")"));
+        (report.notes || []).forEach((n) => kids.push(ui.text("⚠ " + n, { color: "status-warning", size: 12, w: "full", wrap: true })));
         const t = report.totals;
-        kids.push(ui.col({ gap: 4, w: "full" }, [
-            ui.text("At a glance", { size: 13, weight: "semibold" }),
-            ui.text(t.sessions + " sessions" + (t.subagent_sessions > 0 ? " (+" + t.subagent_sessions + " subagents)" : "") + " · " + t.list_text, { size: 12 }),
-            ui.text("Active " + t.active_text + " · inactive " + t.idle_text, weak),
-        ].concat(
-            t.tokens_text ? [ui.text(t.tokens_text, weak)] : [],
-            report.categories_text ? [ui.text(report.categories_text, weak)] : [],
-        )));
+        /** @param {string} label @param {string} value */
+        const stat = (label, value) => ui.col({ gap: 4, grow: 1 }, [
+            ui.text(label, { size: 12, color: "text-base", opacity: 0.82 }),
+            ui.text(value, { size: 19, weight: "semibold", tabular: true }),
+        ]);
+        const overview = [ui.row({ w: "full", gap: 12, wrap: true }, [
+            stat("List price", t.list_text), stat("Active", t.active_text), stat("Sessions", String(t.sessions)),
+        ]), detail("Inactive " + t.idle_text + " · Subagents " + t.subagent_sessions)];
+        if (t.tokens_text) overview.push(detail(t.tokens_text));
+        if (report.categories_text) overview.push(detail(report.categories_text));
+        kids.push(ui.col({ w: "full", gap: 9, pad: 13, radius: 10, fill: "surface-1", shrink: false }, overview));
+        if (report.models.length) {
+            kids.push(section("Models", report.models.slice(0, TOP_MODELS).map((m) => item(m.key, m.list_text))));
+        }
         const top = report.sessions.filter((x) => x.list_usd > 0).slice(0, TOP_SESSIONS);
         if (top.length) {
-            const group = [ui.text("Top sessions", { size: 13, weight: "semibold" })];
-            top.forEach((x) => {
-                group.push(ui.row({ gap: 8, w: "full" }, [
-                    ui.text(x.title, { size: 12 }),
-                    ui.text(x.list_text, { size: 12, weight: "semibold" }),
-                    ui.text([x.active_text].concat(x.flags, x.outcome ? [x.outcome] : []).join(" · "), weak),
-                ]));
-            });
-            kids.push(ui.col({ gap: 4, w: "full" }, group));
-        }
-        if (report.models.length) {
-            const group = [ui.text("Models", { size: 13, weight: "semibold" })];
-            report.models.slice(0, TOP_MODELS).forEach((m) => {
-                group.push(ui.row({ gap: 8, w: "full" }, [ui.text(m.key, { size: 12 }), ui.text(m.list_text, { size: 12, weight: "semibold" })]));
-            });
-            kids.push(ui.col({ gap: 4, w: "full" }, group));
+            kids.push(section("Top sessions", top.map((x) => item(x.title, x.list_text,
+                [x.active_text].concat(x.flags, x.outcome ? [x.outcome] : []).join(" · ")))));
         }
         if (report.label_summary.length || report.unlabeled_sessions > 0) {
-            const group = [ui.text("Outcomes", { size: 13, weight: "semibold" })];
+            const group = [];
             report.label_summary.forEach((l) => {
-                group.push(ui.text(l.outcome + ": " + l.sessions + " sessions · " + l.list_text, { size: 12 }));
+                group.push(item(l.outcome + " (" + l.sessions + ")", l.list_text));
             });
-            if (report.unlabeled_sessions > 0) group.push(ui.text("unlabeled: " + report.unlabeled_sessions + " sessions", weak));
-            kids.push(ui.col({ gap: 4, w: "full" }, group));
+            if (report.unlabeled_sessions > 0) group.push(detail("Unlabeled sessions: " + report.unlabeled_sessions));
+            kids.push(section("Outcomes", group));
         }
         if (report.experiments.length) {
-            const group = [ui.text("Experiments", { size: 13, weight: "semibold" })];
-            report.experiments.forEach((e) => group.push(ui.text(e, weak)));
-            kids.push(ui.col({ gap: 4, w: "full" }, group));
+            kids.push(section("Experiments", report.experiments.map(detail)));
+        }
+        if (report.quota.length) {
+            kids.push(section("Quota", report.quota.map((q) => item(q.account ? q.label + " · " + q.account : q.label,
+                q.value_text + (q.low ? " ⚠" : ""), q.detail_text, q.low))));
         }
         return kids;
     }
 
     /** @param {any} view @param {any} props */
-    function buildPanel(view, props) {
+    function buildPanel(view, props, surface = "panel") {
         if (mode === "allowance") loadAllowance(false);
         else if (mode === "review") loadReview(false);
         else load("auto");
-        const kids = [];
+        const narrow = surface === "menu" || props.width < 500;
+        const actions = [];
         /** @param {string} text @param {string} target @param {string} help */
         const tab = (text, target, help) => ui.button({
-            text: mode === target ? "● " + text : text,
+            text: text, pressed: mode === target, variant: mode === target ? "neutral" : "ghost",
             help: help,
             size: "small",
             onPress: view.Handler(() => { mode = target; changed.Fire(); }),
@@ -534,11 +552,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 onPress: view.Handler(() => { folded = !folded; changed.Fire(); }),
             }));
         }
-        kids.push(ui.row({ gap: 8, w: "full" }, header));
-        (mode === "allowance" ? allowanceKids(view) : mode === "review" ? reviewKids(view) : limitsKids(view)).forEach((k) => kids.push(k));
+        const body = mode === "allowance" ? allowanceKids(view, narrow) : mode === "review" ? reviewKids(view) : limitsKids(view);
 
         const busy = mode === "allowance" ? allowanceFetching : mode === "review" ? reviewFetching : fetching;
-        kids.push(ui.button({
+        actions.push(ui.button({
             text: busy ? "Working…" : (mode === "allowance" ? "Reload allowance" : mode === "review" ? "Reload review" : "Refresh from providers"),
             help: mode === "allowance"
                 ? "Recomputes the multipliers from the quota history"
@@ -554,15 +571,20 @@ module.exports = plugin.defineWindow((ctx) => {
                 else load("manual");
             }),
         }));
-        if (typeof ctx.AddWindow === "function" && Windows && typeof Windows.Open === "function") {
-            kids.push(ui.button({
+        if (surface !== "window" && typeof ctx.AddWindow === "function" && Windows && typeof Windows.Open === "function") {
+            actions.push(ui.button({
                 text: "Open usage window",
                 help: "Opens the usage window for this folder and session",
                 size: "small",
                 onPress: view.Handler(() => { try { Windows.Open("usage"); } catch (e) { /* host without aux windows */ } }),
             }));
         }
-        return ui.col({ w: "full", pad: 16, gap: 12, fill: "bg-base" }, kids);
+        const pad = narrow ? 10 : 16;
+        return ui.col({ w: "full", h: surface === "menu" ? 440 : "full", pad, gap: 10, fill: "bg-base" }, [
+            ui.row({ gap: 4, w: "full", wrap: true, shrink: false }, header),
+            ui.col({ key: mode + reviewRange, w: "full", grow: 1, minH: 0, scrollY: true, gap: 10 }, body),
+            ui.row({ gap: 6, w: "full", wrap: true, shrink: false }, actions),
+        ]);
     }
 
     ctx.AddPanel({
@@ -571,7 +593,7 @@ module.exports = plugin.defineWindow((ctx) => {
         description: "Quota left and subscription allowance (orch-usage server plugin)",
         render: (view, props) => {
             noteDirectory(props && props.directory);
-            return view.Memo("panel", panelVersion(), () => buildPanel(view, props));
+            return view.Memo("panel", panelVersion() + ":" + (props.width < 500), () => buildPanel(view, props));
         },
     });
 
@@ -595,7 +617,7 @@ module.exports = plugin.defineWindow((ctx) => {
         },
         renderMenu: (view, props) => {
             noteDirectory(props && props.directory);
-            return view.Memo("pill-menu", panelVersion(), () => buildPanel(view, props));
+            return view.Memo("pill-menu", panelVersion(), () => buildPanel(view, props, "menu"));
         },
     });
 
@@ -635,11 +657,11 @@ module.exports = plugin.defineWindow((ctx) => {
         ctx.AddWindow({
             id: "usage",
             title: "Usage",
-            width: 560,
-            height: 640,
+            width: 640,
+            height: 720,
             render: (view, props) => {
                 noteDirectory(/** @type {any} */ (props).directory);
-                return view.Memo("usage-window", panelVersion(), () => buildPanel(view, props));
+                return view.Memo("usage-window", panelVersion() + ":" + (props.width < 500), () => buildPanel(view, props, "window"));
             },
         });
     }
