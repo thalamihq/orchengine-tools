@@ -26,7 +26,7 @@
 //! Configuration comes from the environment:
 //!   GITHUB_TOKEN, ZULIP_SERVER, ZULIP_EMAIL, ZULIP_API_KEY
 //!   GITHUB_PREVIEW_TOKEN, GITHUB_PREVIEW_LOGIN (both or neither; opt-in
-//!   writes to the worker-owned preview comment on OrchEngine/orchengine)
+//!   writes to the worker-owned preview comment on thalamihq/orchengine)
 //! Flags: --repo OWNER/NAME --channel NAME --state FILE --interval SECONDS
 //!   --once --preview-dry-run --pr NUMBER (read-only preview smoke mode)
 
@@ -142,7 +142,7 @@ fn parseConfig(init: std.process.Init) !Config {
         .zulip_api_key = env.get("ZULIP_API_KEY") orelse "",
         .preview_token = env.get("GITHUB_PREVIEW_TOKEN") orelse "",
         .preview_login = env.get("GITHUB_PREVIEW_LOGIN") orelse "",
-        .owner = "OrchEngine",
+        .owner = "thalamihq",
         .repo = "orchengine",
         .channel = "prs",
         .state_path = "worker-state.json",
@@ -571,7 +571,7 @@ fn latestReportFrom(comments: []std.json.Value) []const u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Official-repo dependency preview (OrchEngine/orchengine only).
+// Official-repo dependency preview (thalamihq/orchengine only).
 //
 // CI writes the deployment URL from the preview's summarize step (in the
 // Changed files job since Dec 14, formerly the Dependency preview job); the
@@ -581,7 +581,7 @@ fn latestReportFrom(comments: []std.json.Value) []const u8 {
 // the GitHub comment upsert, and feeding the same URL to Zulip.
 
 fn isOfficialRepo(owner: []const u8, repo: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(owner, "OrchEngine") and std.ascii.eqlIgnoreCase(repo, "orchengine");
+    return std.ascii.eqlIgnoreCase(owner, "thalamihq") and std.ascii.eqlIgnoreCase(repo, "orchengine");
 }
 
 /// True when the PR head lives in the configured repo itself (not a fork).
@@ -1012,7 +1012,7 @@ fn runPreviewDryRun(client: *std.http.Client, config: Config, init: std.process.
     try writeOutput(init.io, try allocator.print("PR #{d} head {s}\n", .{ number, head_sha }));
 
     if (!officialSameRepo(config, parsed.value)) {
-        try writeOutput(init.io, "not a same-repo OrchEngine/orchengine PR head; official preview does not apply\n");
+        try writeOutput(init.io, "not a same-repo thalamihq/orchengine PR head; official preview does not apply\n");
         return;
     }
 
@@ -1422,14 +1422,14 @@ test "a card is one link line plus state and CI" {
     const card = try buildCard(std.testing.allocator, .{
         .number = 678,
         .title = "GitHub + Zulip integrations",
-        .url = "https://github.com/OrchEngine/orchengine/pull/678",
+        .url = "https://github.com/thalamihq/orchengine/pull/678",
         .summary = .{ .state = .changes_requested, .actor = "alice" },
         .checks = .{ .passed = 3, .failed = 2 },
         .report = "",
     });
     defer std.testing.allocator.free(card);
     try std.testing.expectEqualStrings(
-        "**[#678 · GitHub + Zulip integrations](https://github.com/OrchEngine/orchengine/pull/678)**\n" ++
+        "**[#678 · GitHub + Zulip integrations](https://github.com/thalamihq/orchengine/pull/678)**\n" ++
             "Changes requested by @alice · CI failing (2 failed, 3 passed)",
         card,
     );
@@ -1561,8 +1561,8 @@ test "only a 40-hex digest is interpolated as a head sha" {
 }
 
 test "official preview needs the official repo and a same-repo head" {
-    const config = Config{ .github_token = "t", .zulip_server = "", .zulip_email = "", .zulip_api_key = "", .owner = "OrchEngine", .repo = "orchengine", .channel = "", .state_path = "" };
-    const same = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"head\":{\"repo\":{\"full_name\":\"OrchEngine/orchengine\"}}}", .{});
+    const config = Config{ .github_token = "t", .zulip_server = "", .zulip_email = "", .zulip_api_key = "", .owner = "thalamihq", .repo = "orchengine", .channel = "", .state_path = "" };
+    const same = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"head\":{\"repo\":{\"full_name\":\"thalamihq/orchengine\"}}}", .{});
     defer same.deinit();
     try std.testing.expect(officialSameRepo(config, same.value));
 

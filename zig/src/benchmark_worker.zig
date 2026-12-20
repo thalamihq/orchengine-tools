@@ -39,16 +39,16 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const zulip = @import("zulip.zig");
 
-const history_url = "https://api.github.com/repos/OrchEngine/orchengine-benchmarks/contents/data/history.json";
+const history_url = "https://api.github.com/repos/thalamihq/orchengine-benchmarks/contents/data/history.json";
 /// Raw contents media type: returns the file bytes directly instead of the
 /// base64 `content` field, which the contents API only supports up to 1 MB.
 const history_accept = "application/vnd.github.raw+json";
-const workflow_runs_api_url = "https://api.github.com/repos/OrchEngine/orchengine/actions/workflows/benchmark.yml/runs?branch=main&per_page=20";
+const workflow_runs_api_url = "https://api.github.com/repos/thalamihq/orchengine/actions/workflows/benchmark.yml/runs?branch=main&per_page=20";
 const github_json_accept = "application/vnd.github+json";
 const dashboard_url = "https://orchengine-benchmarks.pages.dev/";
 /// Honest fallback link for historical entries that carry no source-run
 /// provenance: the workflow's run listing, not some specific run.
-const workflow_runs_url = "https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml";
+const workflow_runs_url = "https://github.com/thalamihq/orchengine/actions/workflows/benchmark.yml";
 /// Latest entry older than this means a full daily cycle published
 /// nothing (workflow failing/disabled/publish broken): report it. 48h
 /// tolerates schedule delays and publish lag.
@@ -357,7 +357,7 @@ fn formatSummary(allocator: Allocator, entry: HistoryEntry) ![]const u8 {
     const run_url = provenanceUrl(entry) orelse blk: {
         const rid = entry.run_id orelse break :blk null;
         if (rid.len == 0) break :blk null;
-        if (allocator.print("https://github.com/OrchEngine/orchengine/actions/runs/{s}", .{rid})) |url| {
+        if (allocator.print("https://github.com/thalamihq/orchengine/actions/runs/{s}", .{rid})) |url| {
             owned_url = url;
             break :blk url;
         } else |_| {
@@ -446,7 +446,7 @@ fn formatFailedSummary(allocator: Allocator, workflow_run: WorkflowRun) ![]const
     var owned_url: ?[]u8 = null;
     defer if (owned_url) |url| allocator.free(url);
     const run_url = if (workflow_run.html_url.len > 0) workflow_run.html_url else blk: {
-        const url = try allocator.print("https://github.com/OrchEngine/orchengine/actions/runs/{d}", .{workflow_run.id});
+        const url = try allocator.print("https://github.com/thalamihq/orchengine/actions/runs/{d}", .{workflow_run.id});
         owned_url = url;
         break :blk url;
     };
@@ -623,26 +623,26 @@ test "formatSummary is a single line linking the dashboard and the run or listin
         .timestamp = "2026-12-08T05:00:00.000Z",
         .commit = "078255d5",
         .runner = "linux-x64",
-        .workflow_run_url = "https://github.com/OrchEngine/orchengine/actions/runs/123",
+        .workflow_run_url = "https://github.com/thalamihq/orchengine/actions/runs/123",
         .benchmarks = &.{.{ .name = "frontend_build_ms", .unit = "ms", .value = 3436 }},
     };
     const text = try formatSummary(std.testing.allocator, with_run);
     defer std.testing.allocator.free(text);
     const expected = "**Nightly benchmark** · 2026-12-08 · `078255d5` · [dashboard](https://orchengine-benchmarks.pages.dev/2026-12-08)";
-    try std.testing.expectEqualStrings(expected ++ " · [run](https://github.com/OrchEngine/orchengine/actions/runs/123)", text);
+    try std.testing.expectEqualStrings(expected ++ " · [run](https://github.com/thalamihq/orchengine/actions/runs/123)", text);
 
     var historical = with_run;
     historical.workflow_run_url = null;
     const fallback = try formatSummary(std.testing.allocator, historical);
     defer std.testing.allocator.free(fallback);
-    try std.testing.expectEqualStrings(expected ++ " · [runs](https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml)", fallback);
+    try std.testing.expectEqualStrings(expected ++ " · [runs](https://github.com/thalamihq/orchengine/actions/workflows/benchmark.yml)", fallback);
 
     var by_run_id = with_run;
     by_run_id.workflow_run_url = null;
     by_run_id.run_id = "48201276296";
     const linked = try formatSummary(std.testing.allocator, by_run_id);
     defer std.testing.allocator.free(linked);
-    try std.testing.expectEqualStrings(expected ++ " · [run](https://github.com/OrchEngine/orchengine/actions/runs/48201276296)", linked);
+    try std.testing.expectEqualStrings(expected ++ " · [run](https://github.com/thalamihq/orchengine/actions/runs/48201276296)", linked);
 }
 
 test "formatTopic names one topic per run from date, commit and runner" {
@@ -739,7 +739,7 @@ test "missing-benchmark report names the last good entry and links the failure" 
 
     const text = try formatMissingSummary(std.testing.allocator, entry, 1796778608 + 2 * 86_400 + 3_600);
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("**Nightly benchmark missing** · no new run published since 2026-12-09 · latest entry `96b1035e` (2 days ago) · [dashboard](https://orchengine-benchmarks.pages.dev/2026-12-09) · [workflow runs](https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml)", text);
+    try std.testing.expectEqualStrings("**Nightly benchmark missing** · no new run published since 2026-12-09 · latest entry `96b1035e` (2 days ago) · [dashboard](https://orchengine-benchmarks.pages.dev/2026-12-09) · [workflow runs](https://github.com/thalamihq/orchengine/actions/workflows/benchmark.yml)", text);
 }
 
 test "parseState accepts the existing cursor shape and rejects corrupt state" {
@@ -1099,7 +1099,7 @@ test "parseWorkflowRuns parses GitHub Actions payload and rejects invalid JSON" 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const runs = try parseWorkflowRuns(arena.allocator(),
-        \\{"total_count":1,"workflow_runs":[{"id":49154435962,"status":"completed","conclusion":"failure","head_sha":"f4a54faa4c47d896f831a2355e5acc3d55e99f70","created_at":"2026-12-13T19:38:00Z","html_url":"https://github.com/OrchEngine/orchengine/actions/runs/49154435962","extra":true}]}
+        \\{"total_count":1,"workflow_runs":[{"id":49154435962,"status":"completed","conclusion":"failure","head_sha":"f4a54faa4c47d896f831a2355e5acc3d55e99f70","created_at":"2026-12-13T19:38:00Z","html_url":"https://github.com/thalamihq/orchengine/actions/runs/49154435962","extra":true}]}
     );
     try std.testing.expectEqual(@as(usize, 1), runs.len);
     try std.testing.expectEqual(@as(i64, 49154435962), runs[0].id);
@@ -1148,7 +1148,7 @@ test "formatFailedTopic and formatFailedSummary link the exact failed run" {
         .conclusion = "failure",
         .head_sha = "f4a54faa4c47d896f831a2355e5acc3d55e99f70",
         .created_at = "2026-12-13T19:38:00Z",
-        .html_url = "https://github.com/OrchEngine/orchengine/actions/runs/49154435962",
+        .html_url = "https://github.com/thalamihq/orchengine/actions/runs/49154435962",
     };
     const topic = try formatFailedTopic(std.testing.allocator, failed);
     defer std.testing.allocator.free(topic);
@@ -1158,7 +1158,7 @@ test "formatFailedTopic and formatFailedSummary link the exact failed run" {
     const text = try formatFailedSummary(std.testing.allocator, failed);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
-        "**Nightly benchmark failed** · 2026-12-13 · `f4a54faa` · `failure` · [run 49154435962](https://github.com/OrchEngine/orchengine/actions/runs/49154435962) · [workflow runs](https://github.com/OrchEngine/orchengine/actions/workflows/benchmark.yml)",
+        "**Nightly benchmark failed** · 2026-12-13 · `f4a54faa` · `failure` · [run 49154435962](https://github.com/thalamihq/orchengine/actions/runs/49154435962) · [workflow runs](https://github.com/thalamihq/orchengine/actions/workflows/benchmark.yml)",
         text,
     );
 }
@@ -1178,7 +1178,7 @@ test "reportFailedRuns posts and checkpoints, respects check-only, and leaves st
         .conclusion = "failure",
         .head_sha = "f4a54faa4c47d896f831a2355e5acc3d55e99f70",
         .created_at = "2026-12-13T19:38:00Z",
-        .html_url = "https://github.com/OrchEngine/orchengine/actions/runs/49154435962",
+        .html_url = "https://github.com/thalamihq/orchengine/actions/runs/49154435962",
     }};
 
     // Check-only: prints and writes nothing.

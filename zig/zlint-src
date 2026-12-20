@@ -14,7 +14,7 @@ fi
 
 if [ ! -d "$dir/.git" ]; then
     mkdir -p "$(dirname "$dir")"
-    git clone --filter=blob:none https://github.com/OrchEngine/zlint.git "$dir"
+    git clone --filter=blob:none https://github.com/thalamihq/zlint.git "$dir"
 fi
 
 # Stay offline when the pin is already present.

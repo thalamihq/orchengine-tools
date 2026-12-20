@@ -34,7 +34,7 @@ Commands:
 - `typecheck-js`, `test-js`, `build-ui`, `test-ui`, `test-ui-update`, `watch-ui`
 
 `orche` is Linux-only for now. The multiplatform follow-up is
-[#26](https://github.com/OrchEngine/orchengine-tools/issues/26). The zlint
+[#26](https://github.com/thalamihq/orchengine-tools/issues/26). The zlint
 tooling is not: `zlint-rules-build`, `zlint-rules-test`, `zlint-rules-golden`,
 and `zlint-release` all run on macOS (aarch64 and x86_64) as well as Linux.
 
