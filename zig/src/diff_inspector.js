@@ -36,10 +36,33 @@
     }
 
     const reviewed = loadSavedReviews();
-    let activeTab = "functions";
+    const fileStorageKey = storageKey + ":files";
+    function loadSavedFileViews() {
+        try {
+            const raw = window.localStorage.getItem(fileStorageKey);
+            return raw ? JSON.parse(raw) : Object.create(null);
+        } catch (_) {
+            return Object.create(null);
+        }
+    }
+    function saveFileViews(map) {
+        try {
+            window.localStorage.setItem(fileStorageKey, JSON.stringify(map));
+        } catch (_) {}
+    }
+
+    const fileViewed = loadSavedFileViews();
+    let activeTab = "files";
     let filterMode = "all";
     let sortMode = "file";
     let searchQuery = "";
+    let fileFilterMode = "all";
+    let fileSearchQuery = "";
+    let activeFilePath = null;
+    const fileCollapsed = Object.create(null);
+    const fileRendered = Object.create(null);
+    const fileLoading = Object.create(null);
+    let fileObserver = null;
     let selectedId = null;
     let activeEdge = null; // { caller, callee }
     let sourceView = "diff"; // diff | head | base | refs
@@ -55,6 +78,13 @@
     const structMap = data.structs || Object.create(null);
     const callSites = data.callSites || [];
     const changedIds = data.changedIds || [];
+    const diffFiles = data.files || [];
+
+    diffFiles.forEach(function (f) {
+        if (fileViewed[f.path] === f.hash) {
+            fileCollapsed[f.path] = true;
+        }
+    });
 
     const sitesByCallee = Object.create(null);
     const sitesByCaller = Object.create(null);
@@ -346,49 +376,123 @@
         return frag;
     }
 
-    // Simple Myers/LCS line diff for function-sized code blocks.
+    function splitFileLines(text) {
+        if (!text) return [];
+        const trimmed = text.charCodeAt(text.length - 1) === 10 ? text.slice(0, -1) : text;
+        return trimmed.split("\n");
+    }
+
+    // Prefix/suffix-trimmed Myers O(ND) line diff; handles full files fast.
     function computeLineDiff(baseLines, headLines) {
-        const m = baseLines.length;
-        const n = headLines.length;
-        if (m * n > 250000) {
-            // Fallback for very large functions: show removed then added.
-            const fallback = [];
-            baseLines.forEach(function (l, i) { fallback.push({ op: "-", baseNo: i + 1, headNo: null, text: l }); });
-            headLines.forEach(function (l, i) { fallback.push({ op: "+", baseNo: null, headNo: i + 1, text: l }); });
-            return fallback;
+        const m0 = baseLines.length;
+        const n0 = headLines.length;
+        let prefix = 0;
+        while (prefix < m0 && prefix < n0 && baseLines[prefix] === headLines[prefix]) {
+            prefix++;
         }
-        const dp = new Array(m + 1);
-        for (let i = 0; i <= m; i++) dp[i] = new Int32Array(n + 1);
-        for (let i = m - 1; i >= 0; i--) {
-            for (let j = n - 1; j >= 0; j--) {
-                if (baseLines[i] === headLines[j]) {
-                    dp[i][j] = dp[i + 1][j + 1] + 1;
-                } else {
-                    dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+        let baseEnd = m0;
+        let headEnd = n0;
+        while (baseEnd > prefix && headEnd > prefix && baseLines[baseEnd - 1] === headLines[headEnd - 1]) {
+            baseEnd--;
+            headEnd--;
+        }
+
+        const ops = [];
+        for (let i = 0; i < prefix; i++) {
+            ops.push({ op: " ", baseNo: i + 1, headNo: i + 1, text: headLines[i] });
+        }
+
+        const a = baseLines.slice(prefix, baseEnd);
+        const b = headLines.slice(prefix, headEnd);
+        const m = a.length;
+        const n = b.length;
+
+        if (m === 0) {
+            for (let j = 0; j < n; j++) {
+                ops.push({ op: "+", baseNo: null, headNo: prefix + j + 1, text: b[j] });
+            }
+        } else if (n === 0) {
+            for (let i = 0; i < m; i++) {
+                ops.push({ op: "-", baseNo: prefix + i + 1, headNo: null, text: a[i] });
+            }
+        } else {
+            const maxD = Math.min(m + n, 2000);
+            const offset = maxD;
+            const v = new Int32Array(2 * maxD + 1);
+            const trace = [];
+            let foundD = -1;
+
+            for (let d = 0; d <= maxD; d++) {
+                trace.push(v.slice());
+                for (let k = -d; k <= d; k += 2) {
+                    let x;
+                    if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+                        x = v[offset + k + 1];
+                    } else {
+                        x = v[offset + k - 1] + 1;
+                    }
+                    let y = x - k;
+                    while (x < m && y < n && a[x] === b[y]) {
+                        x++;
+                        y++;
+                    }
+                    v[offset + k] = x;
+                    if (x >= m && y >= n) {
+                        foundD = d;
+                        break;
+                    }
+                }
+                if (foundD !== -1) break;
+            }
+
+            if (foundD === -1) {
+                for (let i = 0; i < m; i++) {
+                    ops.push({ op: "-", baseNo: prefix + i + 1, headNo: null, text: a[i] });
+                }
+                for (let j = 0; j < n; j++) {
+                    ops.push({ op: "+", baseNo: null, headNo: prefix + j + 1, text: b[j] });
+                }
+            } else {
+                const mid = [];
+                let x = m;
+                let y = n;
+                for (let d = foundD; d > 0; d--) {
+                    const prev = trace[d];
+                    const k = x - y;
+                    let prevK;
+                    if (k === -d || (k !== d && prev[offset + k - 1] < prev[offset + k + 1])) {
+                        prevK = k + 1;
+                    } else {
+                        prevK = k - 1;
+                    }
+                    const prevX = prev[offset + prevK];
+                    const prevY = prevX - prevK;
+                    while (x > prevX && y > prevY) {
+                        x--;
+                        y--;
+                        mid.push({ op: " ", baseNo: prefix + x + 1, headNo: prefix + y + 1, text: b[y] });
+                    }
+                    if (x === prevX) {
+                        y--;
+                        mid.push({ op: "+", baseNo: null, headNo: prefix + y + 1, text: b[y] });
+                    } else {
+                        x--;
+                        mid.push({ op: "-", baseNo: prefix + x + 1, headNo: null, text: a[x] });
+                    }
+                }
+                while (x > 0 && y > 0) {
+                    x--;
+                    y--;
+                    mid.push({ op: " ", baseNo: prefix + x + 1, headNo: prefix + y + 1, text: b[y] });
+                }
+                for (let i = mid.length - 1; i >= 0; i--) {
+                    ops.push(mid[i]);
                 }
             }
         }
-        const ops = [];
-        let i = 0, j = 0;
-        while (i < m && j < n) {
-            if (baseLines[i] === headLines[j]) {
-                ops.push({ op: " ", baseNo: i + 1, headNo: j + 1, text: headLines[j] });
-                i++; j++;
-            } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-                ops.push({ op: "-", baseNo: i + 1, headNo: null, text: baseLines[i] });
-                i++;
-            } else {
-                ops.push({ op: "+", baseNo: null, headNo: j + 1, text: headLines[j] });
-                j++;
-            }
-        }
-        while (i < m) {
-            ops.push({ op: "-", baseNo: i + 1, headNo: null, text: baseLines[i] });
-            i++;
-        }
-        while (j < n) {
-            ops.push({ op: "+", baseNo: null, headNo: j + 1, text: headLines[j] });
-            j++;
+
+        for (let i = baseEnd, j = headEnd; i < m0 && j < n0; i++, j++) {
+            ops.push({ op: " ", baseNo: i + 1, headNo: j + 1, text: headLines[j] });
         }
         return ops;
     }
@@ -937,9 +1041,11 @@
             }
         }
 
-        try {
-            window.history.replaceState(null, "", "#fn-" + encodeURIComponent(id));
-        } catch (_) {}
+        if (options.updateHash !== false) {
+            try {
+                window.history.replaceState(null, "", "#fn-" + encodeURIComponent(id));
+            } catch (_) {}
+        }
 
         renderFunctionList();
         renderInspectorHeader();
@@ -1156,11 +1262,365 @@
         divider.addEventListener("pointercancel", endDrag);
     }
 
+    // --- GitHub-style complete Files tab ---
+    function isFileViewed(file) {
+        return fileViewed[file.path] === file.hash;
+    }
+
+    function getFilteredFiles() {
+        const q = fileSearchQuery.trim().toLowerCase();
+        return diffFiles.filter(function (f) {
+            if (fileFilterMode === "unviewed" && isFileViewed(f)) return false;
+            if (fileFilterMode === "added" && f.status !== "added") return false;
+            if (fileFilterMode === "modified" && f.status !== "modified") return false;
+            if (fileFilterMode === "removed" && f.status !== "removed") return false;
+            if (q && f.path.toLowerCase().indexOf(q) === -1) return false;
+            return true;
+        });
+    }
+
+    function updateFilesViewedStat() {
+        const statEl = root.querySelector("[data-files-viewed-stat]");
+        if (!statEl) return;
+        let done = 0;
+        diffFiles.forEach(function (f) { if (isFileViewed(f)) done++; });
+        statEl.textContent = done + "/" + diffFiles.length + " viewed";
+    }
+
+    function buildFileTree(files) {
+        const rootNode = { name: "", dirs: Object.create(null), files: [] };
+        files.forEach(function (f) {
+            const parts = f.path.split("/");
+            let cur = rootNode;
+            for (let i = 0; i < parts.length - 1; i++) {
+                const seg = parts[i];
+                if (!cur.dirs[seg]) {
+                    cur.dirs[seg] = { name: seg, dirs: Object.create(null), files: [] };
+                }
+                cur = cur.dirs[seg];
+            }
+            cur.files.push({ file: f, basename: parts[parts.length - 1] });
+        });
+        return rootNode;
+    }
+
+    function renderFileTreeNode(node, container) {
+        const dirNames = Object.keys(node.dirs).sort();
+        dirNames.forEach(function (dName) {
+            let cur = node.dirs[dName];
+            let label = cur.name;
+            while (cur.files.length === 0) {
+                const subNames = Object.keys(cur.dirs);
+                if (subNames.length !== 1) break;
+                cur = cur.dirs[subNames[0]];
+                label += "/" + cur.name;
+            }
+            const det = document.createElement("details");
+            det.className = "ft-dir";
+            det.open = true;
+            const sum = document.createElement("summary");
+            sum.className = "ft-dir-head mono";
+            sum.textContent = label;
+            det.appendChild(sum);
+            const children = el("div", "ft-children");
+            renderFileTreeNode(cur, children);
+            det.appendChild(children);
+            container.appendChild(det);
+        });
+
+        node.files.forEach(function (entry) {
+            const f = entry.file;
+            const viewed = isFileViewed(f);
+            const btn = el("button", "ft-file" + (f.path === activeFilePath ? " active" : "") + (viewed ? " viewed" : ""));
+            btn.type = "button";
+            btn.title = f.path;
+            btn.dataset.treeFile = f.path;
+
+            const sym = f.status === "added" ? "+" : f.status === "removed" ? "−" : "~";
+            btn.appendChild(el("span", "fn-status " + f.status, sym));
+            btn.appendChild(el("span", "ft-name mono", entry.basename));
+
+            const stat = el("span", "ft-stat mono");
+            if (f.added > 0) stat.appendChild(el("span", "add", "+" + f.added));
+            if (f.removed > 0) stat.appendChild(el("span", "del", "−" + f.removed));
+            btn.appendChild(stat);
+            btn.appendChild(el("span", "ft-check", viewed ? "✓" : ""));
+
+            btn.addEventListener("click", function () {
+                jumpToFile(f.path);
+            });
+            container.appendChild(btn);
+        });
+    }
+
+    function renderFilesSidebar() {
+        const treeEl = root.querySelector("[data-files-tree]");
+        if (!treeEl) return;
+        treeEl.textContent = "";
+        updateFilesViewedStat();
+
+        const list = getFilteredFiles();
+        if (!list.length) {
+            treeEl.appendChild(el("div", "fn-empty muted", diffFiles.length ? "No files match the current filter." : "No changed files."));
+            return;
+        }
+        const tree = buildFileTree(list);
+        renderFileTreeNode(tree, treeEl);
+    }
+
+    function ensureFileCardLoaded(file, card) {
+        if (!card || fileRendered[file.path] || fileLoading[file.path]) return;
+        const body = card.querySelector("[data-file-body]");
+        if (!body) return;
+
+        if (!file.chunk) {
+            body.textContent = "";
+            body.appendChild(el("div", "file-card-msg", "No file source captured."));
+            fileRendered[file.path] = true;
+            return;
+        }
+
+        if (!chunkCache[file.chunk]) {
+            body.textContent = "";
+            body.appendChild(el("div", "file-card-msg", "Loading complete file…"));
+        }
+
+        fileLoading[file.path] = true;
+        loadChunk(file.chunk).then(function (chunkData) {
+            delete fileLoading[file.path];
+            if (!body.isConnected) return;
+            body.textContent = "";
+            const baseText = chunkData && chunkData.base !== null && chunkData.base !== undefined ? chunkData.base : "";
+            const headText = chunkData && chunkData.head !== null && chunkData.head !== undefined ? chunkData.head : "";
+            const baseLines = splitFileLines(baseText);
+            const headLines = splitFileLines(headText);
+            if (baseLines.length === 0 && headLines.length === 0) {
+                body.appendChild(el("div", "file-card-msg", "Empty file."));
+            } else {
+                const ops = computeLineDiff(baseLines, headLines);
+                renderCodeBlock(body, ops, { base: 1, head: 1 }, "diff");
+            }
+            fileRendered[file.path] = true;
+        }).catch(function (err) {
+            delete fileLoading[file.path];
+            if (!body.isConnected) return;
+            body.textContent = "";
+            const box = el("div", "insp-error");
+            box.appendChild(el("div", null, err && err.message ? err.message : "Could not load file source."));
+            const retry = el("button", "btn-sm", "Retry");
+            retry.type = "button";
+            retry.addEventListener("click", function () { ensureFileCardLoaded(file, card); });
+            box.appendChild(retry);
+            body.appendChild(box);
+        });
+    }
+
+    function setFileCardCollapsed(file, card, collapsed) {
+        fileCollapsed[file.path] = collapsed;
+        card.classList.toggle("collapsed", collapsed);
+        const toggleBtn = card.querySelector("[data-file-toggle]");
+        if (toggleBtn) toggleBtn.textContent = collapsed ? "▸" : "▾";
+        if (!collapsed) {
+            ensureFileCardLoaded(file, card);
+        }
+    }
+
+    function toggleFileViewed(file, card, viewed) {
+        if (viewed) {
+            fileViewed[file.path] = file.hash;
+        } else {
+            delete fileViewed[file.path];
+        }
+        saveFileViews(fileViewed);
+        if (card) {
+            const lbl = card.querySelector(".file-viewed-label");
+            if (lbl) lbl.classList.toggle("viewed", viewed);
+            setFileCardCollapsed(file, card, viewed);
+        }
+        if (fileFilterMode === "unviewed") {
+            renderFilesTab();
+        } else {
+            renderFilesSidebar();
+        }
+    }
+
+    function jumpToFile(path) {
+        activeFilePath = path;
+        root.querySelectorAll(".ft-file").forEach(function (b) {
+            b.classList.toggle("active", b.dataset.treeFile === path);
+        });
+        const card = root.querySelector('.file-card[data-file-path="' + CSS.escape(path) + '"]');
+        if (card) {
+            const file = diffFiles.find(function (f) { return f.path === path; });
+            if (file && fileCollapsed[path]) {
+                setFileCardCollapsed(file, card, false);
+            } else if (file) {
+                ensureFileCardLoaded(file, card);
+            }
+            card.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        try {
+            window.history.replaceState(null, "", "#file-" + encodeURIComponent(path));
+        } catch (_) {}
+    }
+
+    function renderFilesStack() {
+        const stackEl = root.querySelector("[data-files-stack]");
+        const summaryEl = root.querySelector("[data-files-summary]");
+        if (!stackEl) return;
+
+        if (fileObserver) {
+            fileObserver.disconnect();
+            fileObserver = null;
+        }
+        stackEl.textContent = "";
+        Object.keys(fileRendered).forEach(function (k) { delete fileRendered[k]; });
+        Object.keys(fileLoading).forEach(function (k) { delete fileLoading[k]; });
+
+        const list = getFilteredFiles();
+        let totalAdded = 0;
+        let totalRemoved = 0;
+        list.forEach(function (f) {
+            totalAdded += f.added || 0;
+            totalRemoved += f.removed || 0;
+        });
+
+        if (summaryEl) {
+            summaryEl.textContent = "";
+            summaryEl.appendChild(el("strong", null, String(list.length)));
+            summaryEl.appendChild(document.createTextNode(list.length === 1 ? " changed file  " : " changed files  "));
+            const ds = el("span", "file-diffstat mono");
+            ds.appendChild(el("span", "add", "+" + totalAdded));
+            ds.appendChild(el("span", "del", "−" + totalRemoved));
+            summaryEl.appendChild(ds);
+        }
+
+        if (!list.length) {
+            stackEl.appendChild(el("div", "file-card-msg", diffFiles.length ? "No files match the current filter." : "No changed files detected."));
+            return;
+        }
+
+        const fileByPath = Object.create(null);
+        list.forEach(function (f) { fileByPath[f.path] = f; });
+
+        if (window.IntersectionObserver) {
+            fileObserver = new IntersectionObserver(function (entries) {
+                entries.forEach(function (entry) {
+                    if (!entry.isIntersecting) return;
+                    const card = entry.target;
+                    const path = card.dataset.filePath;
+                    const f = fileByPath[path];
+                    if (f && !fileCollapsed[path]) {
+                        ensureFileCardLoaded(f, card);
+                        if (fileObserver) fileObserver.unobserve(card);
+                    }
+                });
+            }, { rootMargin: "600px 0px" });
+        }
+
+        list.forEach(function (f, idx) {
+            const collapsed = !!fileCollapsed[f.path];
+            const viewed = isFileViewed(f);
+            const card = el("section", "file-card" + (collapsed ? " collapsed" : ""));
+            card.dataset.filePath = f.path;
+
+            const head = el("div", "file-card-head");
+            const toggleBtn = el("button", "file-toggle", collapsed ? "▸" : "▾");
+            toggleBtn.type = "button";
+            toggleBtn.title = "Collapse / expand file";
+            toggleBtn.setAttribute("data-file-toggle", "");
+            toggleBtn.addEventListener("click", function () {
+                setFileCardCollapsed(f, card, !fileCollapsed[f.path]);
+            });
+            head.appendChild(toggleBtn);
+
+            const statusCls = f.status === "added" ? "green" : f.status === "removed" ? "red" : "orange";
+            const statusLbl = f.status === "added" ? "+ Added" : f.status === "removed" ? "− Removed" : "~ Modified";
+            head.appendChild(el("span", "pill " + statusCls, statusLbl));
+            head.appendChild(el("span", "file-path mono", f.path));
+
+            const ds = el("span", "file-diffstat mono");
+            if (f.added > 0) ds.appendChild(el("span", "add", "+" + f.added));
+            if (f.removed > 0) ds.appendChild(el("span", "del", "−" + f.removed));
+            head.appendChild(ds);
+
+            const vLabel = el("label", "file-viewed-label" + (viewed ? " viewed" : ""));
+            const vBox = document.createElement("input");
+            vBox.type = "checkbox";
+            vBox.checked = viewed;
+            vBox.addEventListener("change", function () {
+                toggleFileViewed(f, card, vBox.checked);
+            });
+            vLabel.appendChild(vBox);
+            vLabel.appendChild(document.createTextNode("Viewed"));
+            head.appendChild(vLabel);
+            card.appendChild(head);
+
+            const body = el("div", "file-card-body");
+            body.setAttribute("data-file-body", "");
+            card.appendChild(body);
+            stackEl.appendChild(card);
+
+            if (!collapsed) {
+                if (idx < 3 || !fileObserver || (f.chunk && chunkCache[f.chunk])) {
+                    ensureFileCardLoaded(f, card);
+                } else {
+                    fileObserver.observe(card);
+                }
+            }
+        });
+    }
+
+    function renderFilesTab() {
+        renderFilesSidebar();
+        renderFilesStack();
+    }
+
+    const filesSearchInput = root.querySelector("[data-files-search]");
+    if (filesSearchInput) {
+        filesSearchInput.addEventListener("input", function (e) {
+            fileSearchQuery = e.target.value || "";
+            renderFilesTab();
+        });
+    }
+    const filesFilterSel = root.querySelector("[data-files-filter]");
+    if (filesFilterSel) {
+        filesFilterSel.addEventListener("change", function (e) {
+            fileFilterMode = e.target.value || "all";
+            renderFilesTab();
+        });
+    }
+    const expandAllBtn = root.querySelector("[data-files-expand-all]");
+    if (expandAllBtn) {
+        expandAllBtn.addEventListener("click", function () {
+            const list = getFilteredFiles();
+            list.forEach(function (f) {
+                const card = root.querySelector('.file-card[data-file-path="' + CSS.escape(f.path) + '"]');
+                if (card) setFileCardCollapsed(f, card, false);
+                else fileCollapsed[f.path] = false;
+            });
+        });
+    }
+    const collapseAllBtn = root.querySelector("[data-files-collapse-all]");
+    if (collapseAllBtn) {
+        collapseAllBtn.addEventListener("click", function () {
+            const list = getFilteredFiles();
+            list.forEach(function (f) {
+                const card = root.querySelector('.file-card[data-file-path="' + CSS.escape(f.path) + '"]');
+                if (card) setFileCardCollapsed(f, card, true);
+                else fileCollapsed[f.path] = true;
+            });
+        });
+    }
+
     // Keyboard shortcuts.
     document.addEventListener("keydown", function (e) {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
             e.preventDefault();
-            if (searchInput) {
+            if (activeTab === "files" && filesSearchInput) {
+                filesSearchInput.focus();
+                filesSearchInput.select();
+            } else if (searchInput) {
                 setMainTab("functions");
                 searchInput.focus();
                 searchInput.select();
@@ -1174,6 +1634,18 @@
         }
         if (e.metaKey || e.ctrlKey || e.altKey) return;
         const k = e.key.toLowerCase();
+        if (k === "/") {
+            e.preventDefault();
+            if (activeTab === "files" && filesSearchInput) {
+                filesSearchInput.focus();
+            } else if (searchInput) {
+                setMainTab("functions");
+                searchInput.focus();
+            }
+            return;
+        }
+        const isSplitTab = activeTab === "functions" || activeTab === "stacks" || activeTab === "removed";
+        if (!isSplitTab) return;
         if (k === "j") { e.preventDefault(); stepSelection(1); }
         else if (k === "k") { e.preventDefault(); stepSelection(-1); }
         else if (e.key === " ") {
@@ -1186,13 +1658,7 @@
         else if (k === "h") { sourceView = "head"; renderSourceBody(); }
         else if (k === "b") { sourceView = "base"; renderSourceBody(); }
         else if (k === "r") { sourceView = "refs"; renderSourceBody(); }
-        else if (k === "/") {
-            e.preventDefault();
-            if (searchInput) {
-                setMainTab("functions");
-                searchInput.focus();
-            }
-        } else if (e.key === "[") { goBack(); }
+        else if (e.key === "[") { goBack(); }
         else if (e.key === "]") { goForward(); }
         else if (e.key === "Escape") {
             if (activeEdge) { activeEdge = null; renderCallSiteBanner(); }
@@ -1201,22 +1667,38 @@
         }
     });
 
-    // Initial render & deep-link support (#fn-...).
+    // Initial render & deep-link support (#file-... and #fn-...).
     renderProgress();
     renderFunctionList();
-    let initialId = null;
+    renderFilesTab();
+
+    let hashFnId = null;
+    let hashFilePath = null;
     if (window.location.hash && window.location.hash.indexOf("#fn-") === 0) {
         try {
             const decoded = decodeURIComponent(window.location.hash.slice(4));
-            if (fnMap[decoded]) initialId = decoded;
+            if (fnMap[decoded]) hashFnId = decoded;
+        } catch (_) {}
+    } else if (window.location.hash && window.location.hash.indexOf("#file-") === 0) {
+        try {
+            const decoded = decodeURIComponent(window.location.hash.slice(6));
+            if (diffFiles.some(function (f) { return f.path === decoded; })) hashFilePath = decoded;
         } catch (_) {}
     }
-    if (!initialId && changedIds.length > 0) {
-        initialId = changedIds[0];
-    }
+
+    const initialId = hashFnId || (changedIds.length > 0 ? changedIds[0] : null);
     if (initialId) {
-        selectFunction(initialId, { pushHistory: true });
+        selectFunction(initialId, { pushHistory: true, updateHash: !!hashFnId });
     } else {
         renderInspectorHeader();
+    }
+
+    if (hashFnId) {
+        setMainTab("functions");
+    } else {
+        setMainTab("files");
+        if (hashFilePath) {
+            jumpToFile(hashFilePath);
+        }
     }
 })();

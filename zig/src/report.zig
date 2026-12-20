@@ -37,6 +37,7 @@ pub const Paths = struct {
 const ChunkPlan = struct {
     fn_head_chunk: std.StringHashMapUnmanaged([]const u8) = .empty,
     fn_base_chunk: std.StringHashMapUnmanaged([]const u8) = .empty,
+    file_chunk: std.StringHashMapUnmanaged([]const u8) = .empty,
     inline_chunks: std.StringHashMapUnmanaged([]const u8) = .empty,
     chunk_count: usize = 0,
     chunk_bytes: usize = 0,
@@ -534,7 +535,7 @@ fn emitSourceChunks(
         }
     }.less);
 
-    const sources_dir = if (!single_file and bucket_keys.items.len > 0) blk: {
+    const sources_dir = if (!single_file and (bucket_keys.items.len > 0 or d.file_diffs.items.len > 0)) blk: {
         const sd = try std.Io.Dir.path.join(gpa, &.{ out_dir, "sources" });
         try Io.Dir.cwd().createDirPath(io, sd);
         break :blk sd;
@@ -578,6 +579,43 @@ fn emitSourceChunks(
                 try plan.fn_base_chunk.put(gpa, item.fn_id, hash_id);
             }
         }
+
+        if (!(try written_hashes.getOrPut(gpa, hash_id)).found_existing) {
+            plan.chunk_count += 1;
+            if (single_file) {
+                try plan.inline_chunks.put(gpa, hash_id, obj_json);
+                plan.chunk_bytes += obj_json.len;
+            } else {
+                var file_aw = std.Io.Writer.Allocating.init(gpa);
+                defer file_aw.deinit();
+                try file_aw.writer.writeAll("window.__zdependsRegisterChunk(");
+                try jsStringEscape(&file_aw.writer, hash_id);
+                try file_aw.writer.writeByte(',');
+                try file_aw.writer.writeAll(obj_json);
+                try file_aw.writer.writeAll(");\n");
+                const file_path = try std.Io.Dir.path.join(gpa, &.{ sources_dir, try gpa.print("{s}.js", .{hash_id}) });
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = file_path, .data = file_aw.written() });
+                plan.chunk_bytes += file_aw.written().len;
+            }
+        }
+    }
+
+    // Emit complete file source chunks for the Files tab (untruncated).
+    for (d.file_diffs.items) |fd| {
+        if (fd.base_source == null and fd.head_source == null) continue;
+        var body = std.Io.Writer.Allocating.init(gpa);
+        defer body.deinit();
+        const bw = &body.writer;
+        try bw.writeAll("{\"base\":");
+        if (fd.base_source) |bs| try jsStringEscape(bw, bs) else try bw.writeAll("null");
+        try bw.writeAll(",\"head\":");
+        if (fd.head_source) |hs| try jsStringEscape(bw, hs) else try bw.writeAll("null");
+        try bw.writeByte('}');
+        const obj_json = try gpa.dupe(u8, body.written());
+
+        const h64 = std.hash.Wyhash.hash(0x66696c6563686e6b, obj_json);
+        const hash_id = try gpa.print("f-{x:0>12}", .{h64 & 0xffffffffffff});
+        try plan.file_chunk.put(gpa, fd.path, hash_id);
 
         if (!(try written_hashes.getOrPut(gpa, hash_id)).found_existing) {
             plan.chunk_count += 1;
@@ -761,7 +799,21 @@ fn writeDiffPayload(
         }
         try w.writeAll("]}");
     }
-    try w.writeAll("}}");
+    try w.writeAll("},\"files\":[");
+    for (d.file_diffs.items, 0..) |fd, idx| {
+        if (idx != 0) try w.writeByte(',');
+        try w.writeAll("{\"path\":");
+        try jsStringEscape(w, fd.path);
+        try w.print(",\"status\":\"{s}\",\"added\":{d},\"removed\":{d},\"hash\":\"{x:0>16}\",\"chunk\":", .{
+            @tagName(fd.status),
+            fd.added_lines,
+            fd.removed_lines,
+            fd.content_hash,
+        });
+        if (chunk_plan.file_chunk.get(fd.path)) |cid| try jsStringEscape(w, cid) else try w.writeAll("null");
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}");
 }
 
 fn writeHtml(
@@ -1068,7 +1120,50 @@ fn writeHtml(
         \\.tree-row .arrow[data-inspect-edge-caller]:hover{background:#f3e8fd;color:var(--accent)}
         \\.ws-left-sub{display:none;flex:1 1 auto;min-height:0;overflow:auto;flex-direction:column}
         \\.ws-left-sub.active{display:flex}
-        \\@media(max-width:960px){.ws-split{grid-template-columns:1fr;height:auto}.ws-divider{display:none}.ws-left{max-height:42vh}.ws-right{min-height:480px}}
+        \\.files-ws{display:grid;grid-template-columns:280px minmax(0,1fr);gap:14px;align-items:start}
+        \\.files-sidebar{position:sticky;top:12px;max-height:calc(100vh - 24px);display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;background:#fbfcfd;overflow:hidden}
+        \\.files-sidebar-tools{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line);background:#fff}
+        \\.files-sidebar-tools input[type=search]{width:100%;min-width:0;padding:5px 8px;font-size:12px}
+        \\.files-sidebar-row{display:flex;align-items:center;gap:6px}
+        \\.files-sidebar-row select{flex:1 1 auto;border:1px solid var(--line);border-radius:6px;padding:4px 6px;font-size:11.5px;background:#fff;color:var(--fg)}
+        \\.files-viewed-stat{font-size:11px;color:var(--muted);white-space:nowrap}
+        \\.files-tree{flex:1 1 auto;overflow:auto;padding:6px 6px 10px;font-size:12px}
+        \\.ft-dir{margin:0}
+        \\.ft-dir-head{display:flex;align-items:center;gap:5px;padding:3px 6px;border-radius:5px;cursor:pointer;color:var(--muted);font-size:11.5px;list-style:none;user-select:none}
+        \\.ft-dir-head::-webkit-details-marker{display:none}
+        \\.ft-dir-head:hover{background:#eef2f7;color:var(--fg)}
+        \\.ft-dir-head::before{content:"▾";font-size:10px;width:10px;display:inline-block;text-align:center}
+        \\.ft-dir:not([open])>.ft-dir-head::before{content:"▸"}
+        \\.ft-children{padding-left:12px}
+        \\.ft-file{display:flex;align-items:center;gap:5px;width:100%;text-align:left;border:1px solid transparent;background:transparent;padding:4px 6px;border-radius:6px;cursor:pointer;font-size:12px;color:var(--fg)}
+        \\.ft-file:hover{background:#eef2f7}
+        \\.ft-file.active{background:#f3e8fd;border-color:#d8c2f5}
+        \\.ft-file.viewed .ft-name{opacity:.58}
+        \\.ft-name{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        \\.ft-stat{font-size:10.5px;display:inline-flex;gap:3px;flex-shrink:0}
+        \\.ft-stat .add{color:#1a7f37}
+        \\.ft-stat .del{color:#cf222e}
+        \\.ft-check{font-size:11px;color:var(--green);width:12px;text-align:center;flex-shrink:0}
+        \\.files-main{min-width:0}
+        \\.files-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px;padding:7px 12px;border:1px solid var(--line);border-radius:9px;background:var(--panel);font-size:12px}
+        \\.files-toolbar-actions{margin-left:auto;display:flex;gap:6px}
+        \\.files-stack{display:flex;flex-direction:column;gap:12px}
+        \\.file-card{border:1px solid var(--line);border-radius:10px;background:#fff;overflow:clip}
+        \\.file-card-head{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:8px;padding:7px 12px;background:#f6f8fa;border-bottom:1px solid var(--line);font-size:12px}
+        \\.file-card.collapsed .file-card-head{border-bottom-color:transparent}
+        \\.file-toggle{border:0;background:transparent;cursor:pointer;padding:2px 4px;font-size:12px;color:var(--muted);line-height:1}
+        \\.file-toggle:hover{color:var(--fg)}
+        \\.file-path{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        \\.file-diffstat{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;flex-shrink:0}
+        \\.file-diffstat .add{color:#1a7f37}
+        \\.file-diffstat .del{color:#cf222e}
+        \\.file-viewed-label{margin-left:auto;display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:11.5px;color:var(--muted);user-select:none;padding:2px 7px;border:1px solid var(--line);border-radius:6px;background:#fff;flex-shrink:0}
+        \\.file-viewed-label.viewed{background:#f0fff4;border-color:#2da44e;color:#116329;font-weight:600}
+        \\.file-viewed-label input{margin:0;cursor:pointer}
+        \\.file-card-body{overflow-x:auto;background:#fff;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+        \\.file-card.collapsed .file-card-body{display:none}
+        \\.file-card-msg{padding:14px 16px;font-family:Helvetica,Arial,sans-serif;font-size:12px;color:var(--muted)}
+        \\@media(max-width:960px){.ws-split{grid-template-columns:1fr;height:auto}.ws-divider{display:none}.ws-left{max-height:42vh}.ws-right{min-height:480px}.files-ws{grid-template-columns:1fr}.files-sidebar{position:static;max-height:36vh}}
     );
     try w.writeAll("</style></head><body");
     if (diff_opt != null) try w.writeAll(" class=\"diff-mode\"");
@@ -2532,7 +2627,8 @@ fn writeDiffSection(
     // Workspace tabs.
     const total_imports = d.added_file_edges.items.len + d.removed_file_edges.items.len;
     try w.writeAll("<div class=\"ws-tabs\">\n");
-    try w.print("<button type=\"button\" class=\"ws-tab active\" data-ws-tab=\"functions\">Functions ({d})</button>\n", .{d.changed_fn_ids.items.len});
+    try w.print("<button type=\"button\" class=\"ws-tab active\" data-ws-tab=\"files\">Files ({d})</button>\n", .{d.file_diffs.items.len});
+    try w.print("<button type=\"button\" class=\"ws-tab\" data-ws-tab=\"functions\">Functions ({d})</button>\n", .{d.changed_fn_ids.items.len});
     try w.print("<button type=\"button\" class=\"ws-tab\" data-ws-tab=\"stacks\">Call stacks ({d})</button>\n", .{d.added_stacks.items.len});
     try w.print("<button type=\"button\" class=\"ws-tab\" data-ws-tab=\"structs\">Structs ({d})</button>\n", .{d.struct_changes.len});
     try w.print("<button type=\"button\" class=\"ws-tab\" data-ws-tab=\"dependencies\">Dependencies ({d})</button>\n", .{total_imports});
@@ -2543,8 +2639,30 @@ fn writeDiffSection(
     }
     try w.writeAll("</div>\n");
 
+    // Files tab panel (default active, GitHub-style file tree + stacked complete file diffs).
+    try w.writeAll("<div class=\"ws-panel active\" data-ws-panel=\"files\">\n");
+    try w.writeAll("<div class=\"files-ws\">\n");
+    try w.writeAll("<aside class=\"files-sidebar\">\n");
+    try w.writeAll("<div class=\"files-sidebar-tools\">\n");
+    try w.writeAll("<input type=\"search\" data-files-search placeholder=\"Filter files…\">\n");
+    try w.writeAll("<div class=\"files-sidebar-row\">\n");
+    try w.writeAll("<select data-files-filter title=\"Filter files\"><option value=\"all\">All files</option><option value=\"unviewed\">Unviewed only</option><option value=\"added\">Added</option><option value=\"modified\">Modified</option><option value=\"removed\">Removed</option></select>\n");
+    try w.writeAll("<span class=\"files-viewed-stat\" data-files-viewed-stat>0/0 viewed</span>\n");
+    try w.writeAll("</div>\n</div>\n");
+    try w.writeAll("<div class=\"files-tree\" data-files-tree></div>\n");
+    try w.writeAll("</aside>\n");
+    try w.writeAll("<div class=\"files-main\">\n");
+    try w.writeAll("<div class=\"files-toolbar\">\n");
+    try w.writeAll("<span data-files-summary></span>\n");
+    try w.writeAll("<div class=\"files-toolbar-actions\">\n");
+    try w.writeAll("<button type=\"button\" class=\"btn-sm\" data-files-expand-all>Expand all</button>\n");
+    try w.writeAll("<button type=\"button\" class=\"btn-sm\" data-files-collapse-all>Collapse all</button>\n");
+    try w.writeAll("</div>\n</div>\n");
+    try w.writeAll("<div class=\"files-stack\" data-files-stack></div>\n");
+    try w.writeAll("</div>\n</div>\n</div>\n");
+
     // Split-pane workspace panel (active for Functions, Call stacks, and Removed stacks).
-    try w.writeAll("<div class=\"ws-panel active\" data-ws-panel=\"functions\" data-ws-split-host>\n");
+    try w.writeAll("<div class=\"ws-panel\" data-ws-panel=\"functions\" data-ws-split-host>\n");
     try w.writeAll("<div class=\"ws-split\" data-split-pane>\n");
 
     // Left pane: navigation (Functions list OR Call stacks tree).
@@ -2824,4 +2942,57 @@ test "report.html keeps analysed text inside its script tags" {
             try std.testing.expect(mem.find(u8, html, "\\u003c/script\\u003e\\u003cscript\\u003ealert(2)") != null);
         }
     }
+}
+
+test "diff report renders Files tab first and active with complete file payload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try alloc.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+
+    const base_src =
+        \\// untouched header comment
+        \\pub fn keep() void {}
+        \\pub fn edit() u32 { return 1; }
+        \\// untouched footer comment
+        \\
+    ;
+    const head_src =
+        \\// untouched header comment
+        \\pub fn keep() void {}
+        \\pub fn edit() u32 { return 2; }
+        \\// untouched footer comment
+        \\
+    ;
+    var models: [2]Model = undefined;
+    var hierarchies: [2]graph.Hierarchy = undefined;
+    for ([_][]const u8{ base_src, head_src }, [_][]const u8{ "base", "head" }, &models, &hierarchies) |source, name, *m, *h| {
+        const root = try std.Io.Dir.path.join(alloc, &.{ dir, name });
+        try Io.Dir.cwd().createDirPath(io, root);
+        try Io.Dir.cwd().writeFile(io, .{
+            .sub_path = try std.Io.Dir.path.join(alloc, &.{ root, "main.zig" }),
+            .data = source,
+        });
+        m.* = .{ .gpa = alloc, .root = root, .title = name, .settings = .{} };
+        try extract.addPath(m, io, root);
+        try analyze.run(m);
+        h.* = try graph.build(m);
+    }
+    const d = try diff.compute(alloc, &models[0], &hierarchies[0], &models[1], &hierarchies[1], "base", .{});
+    const out_dir = try std.Io.Dir.path.join(alloc, &.{ dir, "out" });
+    const paths = try write(&models[1], io, out_dir, false, &d, .{ .single_file = true });
+    const html = try Io.Dir.cwd().readFileAlloc(io, paths.html, alloc, .limited(16 * 1024 * 1024));
+
+    const files_tab_idx = mem.find(u8, html, "class=\"ws-tab active\" data-ws-tab=\"files\">Files (1)") orelse return error.TestUnexpectedResult;
+    const fns_tab_idx = mem.find(u8, html, "class=\"ws-tab\" data-ws-tab=\"functions\">Functions (1)") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(files_tab_idx < fns_tab_idx);
+    try std.testing.expect(mem.find(u8, html, "class=\"ws-panel active\" data-ws-panel=\"files\"") != null);
+    try std.testing.expect(mem.find(u8, html, "\"files\":[{\"path\":\"main.zig\",\"status\":\"modified\",\"added\":1,\"removed\":1,") != null);
+    // Complete unchanged lines are preserved in the inline file chunk.
+    try std.testing.expect(mem.find(u8, html, "// untouched header comment") != null);
+    try std.testing.expect(mem.find(u8, html, "// untouched footer comment") != null);
 }
