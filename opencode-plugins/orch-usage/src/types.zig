@@ -171,7 +171,13 @@ pub const AllowancePool = struct {
     /// weighted by its API spend); null until some model has a multiplier.
     cap_multiplier: ?f64 = null,
     cap_usd_month: ?f64 = null,
-    /// Ready to show, e.g. "Plus · $20/mo · ≈14× list blended · baseline gpt-5.5".
+    /// Ready to show overall blended result, e.g. "≈42× list ($4.2k/mo cap)"; "" until observed.
+    cap_text: []const u8 = "",
+    /// Calendar month-to-date API list-price spend attributed to this pool.
+    spend_month_usd: f64 = 0,
+    /// Ready to show, e.g. "$48.20".
+    spend_month_text: []const u8 = "",
+    /// Ready to show, e.g. "Plus · $20/mo · ≈14× list".
     summary_text: []const u8 = "",
     note: []const u8 = "",
 };
@@ -180,5 +186,15 @@ pub const AllowancePool = struct {
 pub const AllowanceReport = struct {
     version: u32 = 1,
     generated_at_ms: i64,
+    /// Local calendar month key for the accumulated spend, e.g. "2026-12".
+    month: []const u8 = "",
+    /// Ready to show label, e.g. "December spend".
+    month_label: []const u8 = "",
+    /// Total calendar month-to-date API list-price spend across all sources (deduplicated).
+    month_spend_usd: f64 = 0,
+    /// Ready to show, e.g. "$123.45".
+    month_spend_text: []const u8 = "",
+    /// Total stored interval samples used to fit this report.
+    sample_count: u32 = 0,
     pools: []const AllowancePool,
 };

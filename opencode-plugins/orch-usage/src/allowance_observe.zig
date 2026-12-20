@@ -111,6 +111,16 @@ pub fn dominant(tally: Tally) ?ModelTotal {
     return top;
 }
 
+/// One closed burn interval with its pre-aggregated message tally, stored in `history.sqlite`
+/// so allowance fitting does not re-scan raw messages.
+pub const IntervalSample = struct {
+    interval: Interval,
+    models: []const ModelTotal = &.{},
+    foreign_api_usd: f64 = 0,
+    foreign_tokens: u64 = 0,
+    foreign_count: usize = 0,
+};
+
 /// Observations from every clean interval, and every model's totals over all intervals.
 pub const Collected = struct {
     observations: []const Observation,
@@ -124,19 +134,46 @@ pub fn collect(arena: Allocator, messages: []const PoolMessage, intervals: []con
     var tally: Tally = .{};
     for (intervals) |interval| {
         try tallyInterval(arena, &tally, messages, interval);
-        for (tally.models.items) |model| try mergeTotal(arena, &totals, model);
-        const top = dominant(tally) orelse continue;
-        const burned = interval.delta / 100.0 * share;
-        try observations.append(arena, .{
-            .provider_id = top.provider_id,
-            .model_id = top.model_id,
-            .at_ms = interval.to_ms,
-            .rate = burned / top.api_usd,
-            .api_usd = top.api_usd,
-            .tokens = top.tokens,
-        });
+        try recordSample(arena, &observations, &totals, interval, tally, share);
     }
     return .{ .observations = observations.items, .totals = totals.items };
+}
+
+/// Same as `collect`, over pre-aggregated `IntervalSample`s loaded from storage.
+pub fn collectSamples(arena: Allocator, samples: []const IntervalSample, share: f64) !Collected {
+    var observations: std.ArrayList(Observation) = .empty;
+    var totals: std.ArrayList(ModelTotal) = .empty;
+    for (samples) |sample| {
+        var tally: Tally = .{
+            .foreign_api_usd = sample.foreign_api_usd,
+            .foreign_tokens = sample.foreign_tokens,
+            .foreign_count = sample.foreign_count,
+        };
+        try tally.models.appendSlice(arena, sample.models);
+        try recordSample(arena, &observations, &totals, sample.interval, tally, share);
+    }
+    return .{ .observations = observations.items, .totals = totals.items };
+}
+
+fn recordSample(
+    arena: Allocator,
+    observations: *std.ArrayList(Observation),
+    totals: *std.ArrayList(ModelTotal),
+    interval: Interval,
+    tally: Tally,
+    share: f64,
+) !void {
+    for (tally.models.items) |model| try mergeTotal(arena, totals, model);
+    const top = dominant(tally) orelse return;
+    const burned = interval.delta / 100.0 * share;
+    try observations.append(arena, .{
+        .provider_id = top.provider_id,
+        .model_id = top.model_id,
+        .at_ms = interval.to_ms,
+        .rate = burned / top.api_usd,
+        .api_usd = top.api_usd,
+        .tokens = top.tokens,
+    });
 }
 
 pub const addTotal = mergeTotal;

@@ -1,6 +1,11 @@
 {
   "version": 1,
   "generated_at_ms": 1766000000000,
+  "month": "2025-12",
+  "month_label": "December spend",
+  "month_spend_usd": 42.5,
+  "month_spend_text": "$42.50",
+  "sample_count": 15,
   "pools": [
     {
       "id": "openai:cred_1",
@@ -31,7 +36,12 @@
       ],
       "unattributed_share": 0.1,
       "unattributed_text": "10% of burn unattributed",
-      "summary_text": "Plus · $20/mo · baseline gpt-5",
+      "cap_multiplier": 8.3,
+      "cap_usd_month": 166,
+      "cap_text": "≈8.3× list ($166/mo cap)",
+      "spend_month_usd": 31.6,
+      "spend_month_text": "$31.60",
+      "summary_text": "Plus · $20/mo · ≈8.3× list",
       "note": "10% of burn could not be attributed"
     }
   ]

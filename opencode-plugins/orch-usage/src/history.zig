@@ -52,6 +52,56 @@ const schema_sql =
     \\  last_rows_json TEXT,
     \\  last_attempt_ms INTEGER
     \\);
+    \\CREATE TABLE IF NOT EXISTS allowance_meta (
+    \\  key TEXT PRIMARY KEY,
+    \\  value TEXT NOT NULL
+    \\);
+    \\CREATE TABLE IF NOT EXISTS allowance_intervals (
+    \\  id INTEGER PRIMARY KEY,
+    \\  provider_id TEXT NOT NULL,
+    \\  pool TEXT NOT NULL DEFAULT '',
+    \\  credential_id TEXT NOT NULL DEFAULT '',
+    \\  window TEXT NOT NULL,
+    \\  from_ms INTEGER NOT NULL,
+    \\  to_ms INTEGER NOT NULL,
+    \\  delta REAL NOT NULL,
+    \\  precise INTEGER NOT NULL DEFAULT 0,
+    \\  foreign_api_usd REAL NOT NULL DEFAULT 0,
+    \\  foreign_tokens INTEGER NOT NULL DEFAULT 0,
+    \\  foreign_count INTEGER NOT NULL DEFAULT 0,
+    \\  UNIQUE(provider_id, pool, credential_id, window, from_ms, to_ms)
+    \\);
+    \\CREATE INDEX IF NOT EXISTS allowance_intervals_series ON allowance_intervals(provider_id, pool, credential_id, window, to_ms);
+    \\CREATE TABLE IF NOT EXISTS allowance_interval_models (
+    \\  interval_id INTEGER NOT NULL,
+    \\  provider_id TEXT NOT NULL,
+    \\  model_id TEXT NOT NULL,
+    \\  api_usd REAL,
+    \\  tokens INTEGER NOT NULL DEFAULT 0,
+    \\  PRIMARY KEY(interval_id, provider_id, model_id)
+    \\);
+    \\CREATE TABLE IF NOT EXISTS allowance_seen (
+    \\  msg_key TEXT PRIMARY KEY,
+    \\  time_ms INTEGER NOT NULL,
+    \\  month TEXT NOT NULL,
+    \\  quota_provider TEXT NOT NULL,
+    \\  pool TEXT NOT NULL DEFAULT '',
+    \\  credential_id TEXT NOT NULL DEFAULT '',
+    \\  msg_provider_id TEXT NOT NULL,
+    \\  model_id TEXT NOT NULL,
+    \\  api_usd REAL,
+    \\  tokens INTEGER NOT NULL DEFAULT 0,
+    \\  free INTEGER NOT NULL DEFAULT 0
+    \\);
+    \\CREATE INDEX IF NOT EXISTS allowance_seen_time ON allowance_seen(time_ms);
+    \\CREATE TABLE IF NOT EXISTS allowance_month_spend (
+    \\  month TEXT NOT NULL,
+    \\  provider_id TEXT NOT NULL,
+    \\  pool TEXT NOT NULL DEFAULT '',
+    \\  credential_id TEXT NOT NULL DEFAULT '',
+    \\  api_usd REAL NOT NULL DEFAULT 0,
+    \\  PRIMARY KEY(month, provider_id, pool, credential_id)
+    \\);
 ;
 
 /// One reading per row that has a percent (carrying the row's `pool` and `plan`), stamped

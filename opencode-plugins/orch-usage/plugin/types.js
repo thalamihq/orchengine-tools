@@ -69,8 +69,11 @@
  * @property {number} unattributed_share 0..1, for sorting and meters only
  * @property {number | null} [cap_multiplier] Blended list-price dollars per plan dollar for the pool's own model mix.
  * @property {number | null} [cap_usd_month] Blended list-price dollars the plan allows per month.
+ * @property {string} [cap_text] Ready to show overall result, e.g. "≈42× list ($4.2k/mo cap)".
+ * @property {number} [spend_month_usd] Calendar month-to-date API list-price spend for this pool.
+ * @property {string} [spend_month_text] Ready to show, e.g. "$48.20".
  * @property {string} [unattributed_text] Ready to show, "" when none.
- * @property {string} [summary_text] Ready to show, for example "Plus · $20/mo · baseline gpt-5".
+ * @property {string} [summary_text] Ready to show, for example "Plus · $20/mo · ≈14× list".
  * @property {string} note
  */
 
@@ -79,6 +82,11 @@
  * @typedef {object} AllowanceReport
  * @property {number} version
  * @property {number} generated_at_ms
+ * @property {string} [month] Local calendar month key, e.g. "2026-12".
+ * @property {string} [month_label] Ready to show, e.g. "December spend".
+ * @property {number} [month_spend_usd] Total calendar month-to-date API list-price spend across all sources.
+ * @property {string} [month_spend_text] Ready to show, e.g. "$123.45".
+ * @property {number} [sample_count] Stored interval samples used to fit this report.
  * @property {AllowancePool[]} pools
  */
 
@@ -108,6 +116,7 @@
  * @typedef {object} AllowanceInput
  * @property {string} [provider]
  * @property {number} [days]
+ * @property {boolean} [sync]
  */
 
 /**

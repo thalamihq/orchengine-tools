@@ -20,6 +20,7 @@ test {
     _ = @import("allowance_format.zig");
     _ = @import("allowance_pools_test.zig");
     _ = @import("allowance_joint.zig");
+    _ = @import("allowance_store.zig");
     _ = @import("allowance_review_test.zig");
     _ = @import("source_logs.zig");
     _ = @import("allowance_sources.zig");

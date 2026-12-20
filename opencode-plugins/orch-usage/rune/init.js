@@ -21,8 +21,10 @@ const ui = require("@opencode/ui");
  *   range?: number | null, clean_multiplier?: number | null, value_text: string }} ModelMultiplier
  * @typedef {{ id: string, label: string, plan_usd_month?: number | null, baseline_model?: string | null,
  *   models: ModelMultiplier[], unattributed_share: number, cap_multiplier?: number | null, cap_usd_month?: number | null,
+ *   cap_text?: string, spend_month_usd?: number, spend_month_text?: string,
  *   unattributed_text?: string, summary_text?: string, note: string }} AllowancePool
- * @typedef {{ version: number, generated_at_ms: number, pools: AllowancePool[] }} AllowanceReport
+ * @typedef {{ version: number, generated_at_ms: number, month?: string, month_label?: string,
+ *   month_spend_usd?: number, month_spend_text?: string, sample_count?: number, pools: AllowancePool[] }} AllowanceReport
  * @typedef {{ report: AllowanceReport | null, error: string | null }} AllowanceState
  * @typedef {{ provider_id: string, row_id: string, label: string, account?: string, percent_remaining: number,
  *   value_text: string, detail_text?: string, low?: boolean }} ReviewQuotaLine
@@ -82,7 +84,6 @@ module.exports = plugin.defineWindow((ctx) => {
     /** @type {Record<string, ReviewState & { atMs: number }>} */
     const reviews = {};
     let reviewFetching = false;
-    let folded = false;
     let fetching = false;
     let allowanceFetching = false;
     let lastAttemptMs = 0;
@@ -92,7 +93,7 @@ module.exports = plugin.defineWindow((ctx) => {
     let knownDirectory = "";
 
     function panelVersion() {
-        return changed.Version() + ":" + mode + ":" + reviewRange + ":" + (folded ? "f" : "a");
+        return changed.Version() + ":" + mode + ":" + reviewRange;
     }
 
     /** @param {unknown} v */
@@ -218,7 +219,7 @@ module.exports = plugin.defineWindow((ctx) => {
         allowanceFetching = true;
         allowanceAtMs = now;
         changed.Fire();
-        call("allowance", {}, ALLOWANCE_TIMEOUT_S)
+        call("allowance", manual ? { sync: true } : {}, ALLOWANCE_TIMEOUT_S)
             .then((out) => {
                 const next = asAllowance(out);
                 if (!next) throw new Error("Usage server plugin sent an unexpected answer");
@@ -364,12 +365,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (!p.ok) {
                 groupKids.push(ui.text(p.name + ": " + (p.error_text || "error"), { color: "status-danger", size: 12 }));
             }
-            const lowest = rows.reduce((best, r) => {
-                if (!isFiniteNumber(r.percent_remaining)) return best;
-                return !best || r.percent_remaining < best.percent_remaining ? r : best;
-            }, null);
-            const shown = folded && rows.length > 1 ? [lowest || rows[0]] : rows;
-            shown.forEach((r) => {
+            rows.forEach((r) => {
                 const rowKids = [];
                 const pct = r.percent_remaining;
                 if (isFiniteNumber(pct) && typeof ui.progressCircle === "function") {
@@ -397,8 +393,6 @@ module.exports = plugin.defineWindow((ctx) => {
         return kids;
     }
 
-    /** @type {Record<string, boolean>} */
-    const expanded = {};
     /** @param {string} text */
     function detail(text) {
         return ui.text(text, { size: 12, color: "text-base", opacity: 0.82, w: "full", wrap: true });
@@ -422,8 +416,63 @@ module.exports = plugin.defineWindow((ctx) => {
         ]);
     }
 
+    /** @param {string} value */
+    function shortValue(value) {
+        return value.replace(/ list \([^)]*\)/, "").replace(/ list$/, "");
+    }
+
+    /** @param {AllowancePool} pool */
+    function poolHasSpend(pool) {
+        return isFiniteNumber(pool.spend_month_usd) && pool.spend_month_usd > 0;
+    }
+
+    /** @param {AllowanceReport} report @param {boolean} preview */
+    function monthSpendCard(report, preview) {
+        const label = report.month_label || "This month";
+        const value = report.month_spend_text || "$0.00";
+        return ui.row({
+            w: "full", px: preview ? 10 : 13, py: preview ? 7 : 10, gap: 8,
+            fill: "surface-1", radius: preview ? 8 : 10, shrink: false,
+        }, [
+            ui.text(label, { size: preview ? 12 : 13, color: "text-base", opacity: 0.82, grow: 1, minW: 0, truncate: true }),
+            ui.text(value, { size: preview ? 15 : 18, weight: "semibold", tabular: true, shrink: false, color: "text-strong" }),
+        ]);
+    }
+
+    /** @param {AllowanceReport} report */
+    function allowancePreview(report) {
+        const cards = [];
+        if (report.month_spend_text) cards.push(monthSpendCard(report, true));
+        const active = report.pools.filter((pool) => pool.models.length || poolHasSpend(pool))
+            .slice().sort((a, b) => Number(!!b.models.length) - Number(!!a.models.length) || (b.spend_month_usd || 0) - (a.spend_month_usd || 0));
+        if (!active.length) {
+            cards.push(detail("No allowance data yet."));
+            return cards;
+        }
+        active.forEach((pool) => {
+            const overall = pool.cap_text ? shortValue(pool.cap_text) : (pool.spend_month_text || "");
+            const head = ui.row({ w: "full", gap: 8 }, [
+                ui.text(pool.label, { size: 13, weight: "semibold", color: "text-strong", grow: 1, minW: 0, truncate: true, help: pool.label }),
+                overall ? ui.text(overall, { size: 12, weight: "semibold", tabular: true, shrink: false, color: "text-strong" }) : ui.text("", { size: 12 }),
+            ]);
+            const rows = [head];
+            if (pool.cap_text && poolHasSpend(pool)) {
+                rows.push(ui.text(pool.spend_month_text + " this month", { size: 11, color: "text-weak", w: "full", truncate: true }));
+            }
+            pool.models.forEach((model) => {
+                const value = shortValue(model.value_text);
+                rows.push(ui.row({ w: "full", gap: 8, help: model.model_id + " · " + model.value_text }, [
+                    ui.text(model.model_id, { size: 12, grow: 1, minW: 0, truncate: true }),
+                    ui.text(value, { size: 12, weight: "semibold", tabular: true, maxW: 132, truncate: true }),
+                ]));
+            });
+            cards.push(ui.col({ w: "full", px: 10, py: 7, gap: 4, fill: "surface-1", radius: 8, shrink: false }, rows));
+        });
+        return cards;
+    }
+
     /** @param {any} view @param {boolean} narrow */
-    function allowanceKids(view, narrow) {
+    function allowanceKids(view, narrow, preview = false) {
         const kids = [];
         if (!allowance) {
             kids.push(ui.text(allowanceFetching ? "Loading allowance…" : "No allowance data loaded yet.", { size: 12 }));
@@ -433,42 +482,41 @@ module.exports = plugin.defineWindow((ctx) => {
         if (allowance.error) kids.push(ui.text(allowance.error, { color: "status-danger", size: 12, w: "full", wrap: true }));
         const report = allowance.report;
         if (!report) return kids;
-        kids.push(detail("Computed " + agoText(report.generated_at_ms)));
+        if (preview) return kids.concat(allowancePreview(report));
+        if (report.month_spend_text) kids.push(monthSpendCard(report, false));
         if (!report.pools.length) {
-            kids.push(ui.text("No allowance data yet: it needs a few quota samples.", { size: 12 }));
+            kids.push(detail("No allowance data yet."));
+            return kids;
         }
-        // Every figure and sentence below is the server's, drawn as given.
-        const pools = report.pools.slice().sort((a, b) => Number(!!b.models.length) - Number(!!a.models.length));
+        const pools = report.pools.slice().sort((a, b) =>
+            Number(!!b.models.length) - Number(!!a.models.length) || (b.spend_month_usd || 0) - (a.spend_month_usd || 0));
         pools.forEach((pool) => {
             const groupKids = [];
-            if (pool.summary_text) groupKids.push(detail(pool.summary_text));
+            const headerValue = pool.cap_text || (pool.spend_month_text ? pool.spend_month_text + " this month" : "");
+            const headerRow = ui.row({ gap: 12, w: "full" }, [
+                ui.text(pool.label, { size: 14, weight: "semibold", color: "text-strong", grow: 1, minW: 0, truncate: true, help: pool.label }),
+                headerValue ? ui.text(headerValue, { size: 13, weight: "semibold", tabular: true, shrink: false, color: "text-strong" }) : ui.text("", { size: 12 }),
+            ]);
+            groupKids.push(headerRow);
+            const subParts = [];
+            if (pool.plan_usd_month) subParts.push("$" + (Number.isInteger(pool.plan_usd_month) ? pool.plan_usd_month : pool.plan_usd_month.toFixed(2)) + "/mo");
+            if (pool.cap_text && pool.spend_month_text) subParts.push(pool.spend_month_text + " this month");
+            if (subParts.length) groupKids.push(detail(subParts.join(" · ")));
             (pool.models || []).forEach((m) => {
-                const confidence = m.confidence + " confidence · " + m.samples + (m.samples === 1 ? " sample" : " samples");
                 groupKids.push(narrow || m.value_text.length > 36
-                    ? ui.col({ w: "full", gap: 3 }, [
+                    ? ui.col({ w: "full", gap: 2 }, [
                         ui.text(m.model_id, { size: 13, w: "full", wrap: true }),
                         ui.text(m.value_text, { size: 13, weight: "semibold", w: "full", wrap: true }),
-                        detail(confidence),
                     ])
-                    : item(m.model_id, m.value_text, confidence));
+                    : item(m.model_id, m.value_text));
             });
-            if (pool.unattributed_text) groupKids.push(detail(pool.unattributed_text));
-            if (pool.note) {
-                const long = pool.models.length > 0 && pool.note.length > 100;
-                if (long) groupKids.push(ui.button({
-                    text: expanded[pool.id] ? "Hide details" : "Calculation details",
-                    variant: "ghost", size: "small",
-                    onPress: view.Handler(() => { expanded[pool.id] = !expanded[pool.id]; changed.Fire(); }),
-                }));
-                if (!long || expanded[pool.id]) groupKids.push(detail(pool.note));
-            }
-            kids.push(section(pool.label, groupKids));
+            kids.push(ui.col({ gap: 7, pad: 13, radius: 10, w: "full", fill: "surface-1", shrink: false }, groupKids));
         });
         return kids;
     }
 
     /** @param {any} view */
-    function reviewKids(view) {
+    function reviewKids(view, preview = false) {
         const kids = [];
         const picker = REVIEW_RANGES.map((r) => ui.button({
             text: r.title, variant: r.key === reviewRange ? "neutral" : "ghost", pressed: r.key === reviewRange,
@@ -497,11 +545,12 @@ module.exports = plugin.defineWindow((ctx) => {
             stat("List price", t.list_text), stat("Active", t.active_text), stat("Sessions", String(t.sessions)),
         ]), detail("Inactive " + t.idle_text + " · Subagents " + t.subagent_sessions)];
         if (t.tokens_text) overview.push(detail(t.tokens_text));
-        if (report.categories_text) overview.push(detail(report.categories_text));
+        if (!preview && report.categories_text) overview.push(detail(report.categories_text));
         kids.push(ui.col({ w: "full", gap: 9, pad: 13, radius: 10, fill: "surface-1", shrink: false }, overview));
         if (report.models.length) {
             kids.push(section("Models", report.models.slice(0, TOP_MODELS).map((m) => item(m.key, m.list_text))));
         }
+        if (preview) return kids;
         const top = report.sessions.filter((x) => x.list_usd > 0).slice(0, TOP_SESSIONS);
         if (top.length) {
             kids.push(section("Top sessions", top.map((x) => item(x.title, x.list_text,
@@ -530,7 +579,8 @@ module.exports = plugin.defineWindow((ctx) => {
         if (mode === "allowance") loadAllowance(false);
         else if (mode === "review") loadReview(false);
         else load("auto");
-        const narrow = surface === "menu" || props.width < 500;
+        const preview = surface === "menu";
+        const narrow = preview || props.width < 500;
         const actions = [];
         /** @param {string} text @param {string} target @param {string} help */
         const tab = (text, target, help) => ui.button({
@@ -541,24 +591,16 @@ module.exports = plugin.defineWindow((ctx) => {
         });
         const header = [
             tab("Quota", "limits", "Quota left by provider"),
-            tab("Allowance", "allowance", "Per-model subscription multipliers"),
+            tab("Allowance", "allowance", "Subscription allowance and monthly spend"),
             tab("Review", "review", "Usage review: today, yesterday or 7 days"),
         ];
-        if (mode === "limits") {
-            header.push(ui.button({
-                text: folded ? "Show all" : "Summary only",
-                help: folded ? "Show every quota row, grouped by provider" : "Show one row per provider",
-                size: "small",
-                onPress: view.Handler(() => { folded = !folded; changed.Fire(); }),
-            }));
-        }
-        const body = mode === "allowance" ? allowanceKids(view, narrow) : mode === "review" ? reviewKids(view) : limitsKids(view);
+        const body = mode === "allowance" ? allowanceKids(view, narrow, preview) : mode === "review" ? reviewKids(view, preview) : limitsKids(view);
 
         const busy = mode === "allowance" ? allowanceFetching : mode === "review" ? reviewFetching : fetching;
         actions.push(ui.button({
             text: busy ? "Working…" : (mode === "allowance" ? "Reload allowance" : mode === "review" ? "Reload review" : "Refresh from providers"),
             help: mode === "allowance"
-                ? "Recomputes the multipliers from the quota history"
+                ? "Updates stored samples and refreshes allowance"
                 : mode === "review"
                     ? "Builds the review again from OpenCode's history"
                     : "Asks every provider for fresh quota now",
@@ -580,9 +622,9 @@ module.exports = plugin.defineWindow((ctx) => {
             }));
         }
         const pad = narrow ? 10 : 16;
-        return ui.col({ w: "full", h: surface === "menu" ? 440 : "full", pad, gap: 10, fill: "bg-base" }, [
+        return ui.col({ w: "full", h: preview ? (mode === "allowance" ? 380 : 440) : "full", clip: preview, pad, gap: preview ? 7 : 10, fill: "bg-base" }, [
             ui.row({ gap: 4, w: "full", wrap: true, shrink: false }, header),
-            ui.col({ key: mode + reviewRange, w: "full", grow: 1, minH: 0, scrollY: true, gap: 10 }, body),
+            ui.col({ key: mode + reviewRange, w: "full", grow: 1, minH: 0, scrollY: true, gap: preview ? 6 : 10 }, body),
             ui.row({ gap: 6, w: "full", wrap: true, shrink: false }, actions),
         ]);
     }

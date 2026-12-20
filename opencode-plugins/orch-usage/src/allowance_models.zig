@@ -243,20 +243,39 @@ pub fn residual(
     plan_share: f64,
     stats: []const ModelStat,
 ) !?Residual {
+    const samples = try arena.alloc(observe.IntervalSample, intervals.len);
+    var tally: observe.Tally = .{};
+    for (intervals, samples) |interval, *slot| {
+        try observe.tallyInterval(arena, &tally, messages, interval);
+        slot.* = .{
+            .interval = interval,
+            .models = try arena.dupe(observe.ModelTotal, tally.models.items),
+            .foreign_api_usd = tally.foreign_api_usd,
+            .foreign_tokens = tally.foreign_tokens,
+            .foreign_count = tally.foreign_count,
+        };
+    }
+    return residualSamples(samples, plan_share, stats);
+}
+
+/// Same as `residual`, over pre-aggregated `IntervalSample`s loaded from storage.
+pub fn residualSamples(
+    samples: []const observe.IntervalSample,
+    plan_share: f64,
+    stats: []const ModelStat,
+) ?Residual {
     const base_rate = if (baseline(stats)) |base| base.rate else null;
     var consumed: f64 = 0;
     var explained: f64 = 0;
     var blocked: f64 = 0;
-    var tally: observe.Tally = .{};
-    for (intervals) |interval| {
-        const burned = interval.delta / 100.0 * plan_share;
+    for (samples) |sample| {
+        const burned = sample.interval.delta / 100.0 * plan_share;
         consumed += burned;
-        try observe.tallyInterval(arena, &tally, messages, interval);
-        if (tally.foreign_count > 0) {
+        if (sample.foreign_count > 0) {
             blocked += burned;
             continue;
         }
-        for (tally.models.items) |model| {
+        for (sample.models) |model| {
             const rate = rateOf(stats, model) orelse base_rate orelse continue;
             explained += rate * model.api_usd;
         }

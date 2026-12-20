@@ -71,8 +71,10 @@ export function poolOptions(pools) {
     title: pool.label,
     value: pool.id,
     description:
-      [pool.summary_text, pool.unattributed_text, pool.note].filter((part) => part).join(" · ") || undefined,
-    footer: `${pool.models.length} model${pool.models.length === 1 ? "" : "s"}`,
+      [pool.summary_text, pool.spend_month_text ? `${pool.spend_month_text} this month` : ""]
+        .filter((part) => part)
+        .join(" · ") || undefined,
+    footer: pool.cap_text || pool.spend_month_text || `${pool.models.length} model${pool.models.length === 1 ? "" : "s"}`,
   }));
 }
 
@@ -84,7 +86,6 @@ export function modelOptions(pool) {
   return pool.models.map((model) => ({
     title: model.model_id,
     value: `${model.provider_id}/${model.model_id}`,
-    description: `${model.confidence} confidence, ${model.samples} samples`,
     footer: model.value_text,
     category: model.provider_id,
   }));

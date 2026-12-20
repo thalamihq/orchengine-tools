@@ -33,8 +33,11 @@ const Source = struct {
     caveat_pool: []const u8 = "",
 };
 
-const claude_providers = [_][]const u8{ "claude-agent", "claude-code" };
-const agy_providers = [_][]const u8{ "antigravity", "antigravity-acp", "google-agy" };
+pub const claude_providers = [_][]const u8{ "claude-agent", "claude-code" };
+pub const agy_providers = [_][]const u8{ "antigravity", "antigravity-acp", "google-agy" };
+
+/// Minimum overlap slack when dropping `opencode.db` messages already covered by a tool log.
+pub const overlap_slack_ms_pub: i64 = overlap_slack_ms;
 
 /// Anthropic bills cache writes, but Antigravity transcripts only count cache reads, so Claude
 /// spend seen there leaves out the writes.

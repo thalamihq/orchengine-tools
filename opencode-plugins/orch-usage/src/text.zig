@@ -69,21 +69,23 @@ pub fn snapshot(out: *std.Io.Writer, value: types.Snapshot) !void {
 }
 
 pub fn allowance(out: *std.Io.Writer, value: types.AllowanceReport) !void {
-    if (value.pools.len == 0) try out.writeAll("No subscription pools observed yet.\n");
+    if (value.month_spend_text.len > 0) {
+        const label = if (value.month_label.len > 0) value.month_label else "Month spend";
+        try out.print("{s}: {s}\n", .{ label, value.month_spend_text });
+    }
+    if (value.pools.len == 0) {
+        try out.writeAll("No subscription pools yet.\n");
+        return;
+    }
     for (value.pools) |pool| {
         try out.print("{s}", .{pool.label});
-        if (pool.plan_usd_month) |usd| try out.print("  (plan ${d:.0}/month)", .{usd});
+        if (pool.cap_text.len > 0) try out.print("  {s}", .{pool.cap_text});
+        if (pool.spend_month_text.len > 0) try out.print("  ({s} this month)", .{pool.spend_month_text});
         try out.writeByte('\n');
         for (pool.models) |model| try allowanceModel(out, model);
-        if (pool.unattributed_share > 0.005) {
-            try out.print("  unattributed burn: {d:.0}%\n", .{pool.unattributed_share * 100});
-        }
-        if (pool.note.len > 0) try out.print("  note: {s}\n", .{pool.note});
     }
 }
 
 fn allowanceModel(out: *std.Io.Writer, model: types.ModelMultiplier) !void {
-    try out.print("  {s:<32} {s}", .{ model.model_id, model.value_text });
-    if (model.relative) |relative| try out.print("  [{d:.2}x baseline, {t} confidence]", .{ relative, model.confidence });
-    try out.writeByte('\n');
+    try out.print("  {s:<32} {s}\n", .{ model.model_id, model.value_text });
 }
