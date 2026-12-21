@@ -153,8 +153,10 @@ earlier request, and a 429 is always respected.
   `last_attempt_ms` and `last_ok_ms` (a database from before attempts were
   stored only has the latter). A unit inside its spacing makes no request.
 - A unit inside its spacing or cooldown shows its last good rows with
-  `Row.stale = true` and `detail_text` "cached 2m ago" (spacing) or "cached 12m
-  ago · rate limited, retry in 8m" (cooldown), and its provider stays `ok = true`.
+  `Row.stale = true` and `detail_text` recomputed as "resets in 3h 12m"
+  (spacing, falling back to "cached 2m ago" when the row has no reset time) or
+  "resets in 3h 12m · rate limited, retry in 8m" (cooldown, falling back to
+  "cached 12m ago · rate limited, retry in 8m"), and its provider stays `ok = true`.
   With no cache, or one that does not parse, it is `ok = false`: "Claude checked
   2m ago, next check in 3m" (spacing), or "Claude is rate limiting quota checks,
   retry in 8m" (cooldown). After fixing a bad login a wait of up to the spacing
