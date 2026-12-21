@@ -14,10 +14,10 @@ const joint = @import("allowance_joint.zig");
 const models = @import("allowance_models.zig");
 const observe = @import("allowance_observe.zig");
 const plans_mod = @import("allowance_plans.zig");
-const review_time = @import("review_time.zig");
 const route = @import("allowance_route.zig");
 const series = @import("allowance_series.zig");
 const pricing = @import("pricing.zig");
+const review_time = @import("review_time.zig");
 const types = @import("types.zig");
 
 pub const PricedMessage = route.PricedMessage;

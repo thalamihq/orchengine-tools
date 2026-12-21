@@ -656,11 +656,11 @@ fn insertTestMessage(db: *sqlite.Db, id: []const u8, created: i64, model: []cons
     defer stmt.deinit();
     var buf: [512]u8 = undefined;
     const data = if (cred) |c|
-        try std.fmt.bufPrint(&buf,
+        try mem.print(&buf,
             \\{{"model":{{"id":"{s}","providerID":"{s}"}},"credentialID":"{s}","tokens":{{"input":{d},"output":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":{d},"completed":{d}}}}}
         , .{ model, provider, c, input_tokens, created, created })
     else
-        try std.fmt.bufPrint(&buf,
+        try mem.print(&buf,
             \\{{"model":{{"id":"{s}","providerID":"{s}"}},"tokens":{{"input":{d},"output":0,"cache":{{"read":0,"write":0}}}},"time":{{"created":{d},"completed":{d}}}}}
         , .{ model, provider, input_tokens, created, created });
     try stmt.bindText(1, id);
