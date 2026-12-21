@@ -1,0 +1,7 @@
+id = "orch-usage"
+name = "Usage"
+version = "0.1.0"
+contract = "1.15"
+description = "Quota-left panel, composer pill and allowance view from the orch-usage server plugin RPC (orchengine.usage)"
+entry = "init.js"
+capabilities = ["server-rpc", "windows"]

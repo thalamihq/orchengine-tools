@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "generated_at_ms": 1766000000000,
+  "providers": [
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "ok": true,
+      "error_text": null,
+      "rows": [
+        {
+          "id": "openai.five_hour",
+          "provider_id": "openai",
+          "account": "Plus",
+          "credential_id": "cred_1",
+          "pool": "",
+          "label": "5h",
+          "window": "five_hour",
+          "percent_remaining": 42.5,
+          "resets_at_ms": 1766010800000,
+          "value_text": "42% left",
+          "detail_text": "resets in 3h 0m"
+        },
+        {
+          "id": "openai.weekly",
+          "provider_id": "openai",
+          "account": "Plus",
+          "credential_id": "cred_1",
+          "pool": "",
+          "label": "Weekly",
+          "window": "weekly",
+          "percent_remaining": 80,
+          "resets_at_ms": null,
+          "value_text": "80% left",
+          "detail_text": ""
+        }
+      ]
+    },
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "ok": false,
+      "error_text": "login expired, sign in again in OpenCode",
+      "rows": []
+    }
+  ]
+}

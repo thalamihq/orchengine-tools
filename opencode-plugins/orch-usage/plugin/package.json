@@ -1,0 +1,27 @@
+{
+  "name": "orch-usage-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode server and TUI plugin for orch-usage: spawns the Zig binary and forwards its JSON.",
+  "exports": {
+    ".": "./index.js",
+    "./server": "./index.js",
+    "./tui": "./tui.js"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc --noEmit -p ../rune",
+    "test": "node --test test/ && node ../rune/tests/fixture-harness.js"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@standard-schema/spec": "^1.1.0",
+    "@types/node": "22.20.7",
+    "typescript": "7.0.2"
+  },
+  "overrides": {
+    "tar": "^8.1.9",
+    "glob": "^15.0.8",
+    "minimatch": "^11.0.17"
+  }
+}

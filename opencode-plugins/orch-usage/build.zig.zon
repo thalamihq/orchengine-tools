@@ -1,0 +1,12 @@
+.{
+    .name = .orch_usage,
+    .version = "0.1.0",
+    .fingerprint = 0x101f6a4d5b28889f,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

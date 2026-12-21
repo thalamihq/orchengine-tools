@@ -1,0 +1,10 @@
+[Unit]
+Description=Generate the daily OpenCode AI usage review (orch-usage)
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=XDG_STATE_HOME=%h/.local/state
+# Adjust the paths to where this repository and the orch-usage binary live.
+Environment=ORCH_USAGE=%h/.local/bin/orch-usage
+ExecStart=%h/Projects/orchengine-tools/opencode-plugins/orch-usage/systemd/daily-report.sh yesterday

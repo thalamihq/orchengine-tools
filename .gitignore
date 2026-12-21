@@ -8,3 +8,5 @@
 /zig/zlint/
 /.tmp/
 /zig/.tmp/
+/opencode-plugins/orch-usage/zig-out/
+/opencode-plugins/orch-usage/.zig-cache/

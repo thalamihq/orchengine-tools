@@ -1,0 +1,16 @@
+{
+  "plans": {
+    "openai": { "plus": 20, "pro": 200, "team": 30 },
+    "anthropic": { "pro": 20, "max_5x": 100, "max_20x": 200 },
+    "opencode-go": { "go": 10 }
+  },
+  "providers": {
+    "openai": 20,
+    "anthropic": 20,
+    "google-agy": 20,
+    "opencode-go": 10,
+    "copilot": 10
+  },
+  "pools": {},
+  "credentials": {}
+}

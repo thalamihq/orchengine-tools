@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "day": "2025-12-17",
+  "timezone": "Europe/Lisbon",
+  "from_ms": 1765929600000,
+  "to_ms": 1766016000000,
+  "generated_at_ms": 1766000000000,
+  "quota": [
+    {
+      "provider_id": "openai",
+      "row_id": "openai.weekly",
+      "label": "Plus Weekly",
+      "account": "Work",
+      "window": "weekly",
+      "percent_remaining": 18,
+      "resets_at_ms": null,
+      "read_at_ms": 1765999000000,
+      "value_text": "18% left",
+      "detail_text": "resets Dec 19, 15:04",
+      "low": true
+    }
+  ],
+  "totals": {
+    "sessions": 3,
+    "subagent_sessions": 1,
+    "user_turns": 12,
+    "steps": 80,
+    "active_ms": 5400000,
+    "idle_ms": 3600000,
+    "list_usd": 12.5,
+    "active_text": "1.5h",
+    "idle_text": "1h",
+    "list_text": "$12.50",
+    "tokens_text": "13.04M input · 3075K output · 454.8M cache read",
+    "rates_text": "17.0 steps/prompt · 1.3 tool calls/step · 49% reasoning"
+  },
+  "categories_text": "Understanding 66% · Writing 2% · Fix+verify 2% · Planning 12% · Other 18%",
+  "sessions": [
+    {
+      "session_id": "ses_a",
+      "title": "Refactor the parser",
+      "directory": "/work/a",
+      "is_subagent": false,
+      "list_usd": 9.1,
+      "active_text": "1.1h",
+      "list_text": "$9.10",
+      "flags": [
+        "3 redundant reads"
+      ],
+      "outcome": null
+    },
+    {
+      "session_id": "ses_b",
+      "title": "Fix CI",
+      "directory": "/work/b",
+      "is_subagent": false,
+      "list_usd": 3.4,
+      "active_text": "0.4h",
+      "list_text": "$3.40",
+      "flags": [],
+      "outcome": "useful"
+    },
+    {
+      "session_id": "ses_free",
+      "title": "Free chat",
+      "directory": "/work/c",
+      "is_subagent": false,
+      "list_usd": 0,
+      "active_text": "0.1h",
+      "list_text": "$0.00",
+      "flags": [],
+      "outcome": null
+    }
+  ],
+  "models": [
+    {
+      "key": "openai/gpt-5#high",
+      "provider_id": "openai",
+      "model_id": "gpt-5",
+      "list_usd": 12.5,
+      "list_text": "$12.50"
+    }
+  ],
+  "label_summary": [
+    {
+      "outcome": "useful",
+      "sessions": 1,
+      "list_usd": 3.4,
+      "list_text": "$3.40"
+    }
+  ],
+  "unlabeled_sessions": 1,
+  "done": [
+    {
+      "id": "d1",
+      "created_at_ms": 1765990000000,
+      "text": "Shipped the parser fix"
+    }
+  ],
+  "notes": [
+    "Labels could not be read: labels.json is not valid JSON of the expected shape. They are left out of this report and the file was not changed."
+  ],
+  "experiments": [
+    "Try range reads before full-file reads"
+  ]
+}

@@ -10,6 +10,22 @@ permissions:
   contents: read
 
 jobs:
+  orch-usage-js:
+    name: orch-usage plugins
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: opencode-plugins/orch-usage/plugin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "26.15.0"
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm run typecheck
+      - run: npm test
+
   zig:
     name: Zig
     runs-on: ubuntu-latest
@@ -28,12 +44,21 @@ jobs:
       - run: cd zig && ./zlint-rules-build
       - run: cd zig && ./zlint-rules-golden
       - run: cd zig && ./bin/zlint-orche -q -c zlint.json src zlint_rules
+      - name: orch-usage
+        working-directory: opencode-plugins/orch-usage
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+          zig fmt --check build.zig src/*.zig
+          zig build -Doptimize=ReleaseSafe
+          zig build test
+          ../../zig/bin/zlint-orche --deny-warnings -c ../../zig/zlint.json src
       - run: cd zig && ./zig-out/bin/orche --help
       - run: cd zig && ./zigdepends-test
       - name: ShellCheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update; sudo apt-get install -y shellcheck; }
-          shellcheck zig/zlint-download zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test zig/zlint-scripts-test zig/zigdepends zig/zigdepends-build zig/zigdepends-test zig/zigdepends-diff-test
+          shellcheck zig/zlint-download zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test zig/zlint-scripts-test zig/zigdepends zig/zigdepends-build zig/zigdepends-test zig/zigdepends-diff-test opencode-plugins/orch-usage/systemd/daily-report.sh
 
   zigdepends-preview:
     name: Dependency preview
