@@ -77,10 +77,8 @@ const PrState = struct {
     resolved: bool = false,
     /// Topic has been moved to the archive channel.
     archived: bool = false,
-    /// Positive report cache: the published URL for `preview_sha`. Only shown
-    /// while the PR head still equals `preview_sha`; a new head hides it until
-    /// the report of that head is published.
-    preview_sha: []const u8 = "",
+    /// Cached report link. It names its commit, so it is only shown while that
+    /// is the PR head; a new head hides it until its own report is published.
     preview_url: []const u8 = "",
 };
 
@@ -539,7 +537,7 @@ fn isHexSha(sha: []const u8) bool {
 
 /// The cached report URL, only while it belongs to this head.
 fn cachedPreviewUrl(entry: PrState, current_sha: []const u8) []const u8 {
-    return if (mem.eql(u8, entry.preview_sha, current_sha)) entry.preview_url else "";
+    return if (preview.isReportUrl(entry.preview_url, entry.number, current_sha)) entry.preview_url else "";
 }
 
 /// The published report of this head, or null while there is none.
@@ -560,13 +558,7 @@ fn resolvePreviewInner(ctx: *Ctx, config: Config, entry: *PrState, number: i64, 
     const cached = cachedPreviewUrl(entry.*, head_sha);
     if (cached.len > 0) return cached;
     const url = (try fetchReportUrl(ctx.*, config, number, head_sha)) orelse return "";
-    // Assign the cache only after every allocation succeeds, so a
-    // failure cannot leave SHA and URL describing different commits.
-    const new_sha = try ctx.allocator.dupe(u8, head_sha);
-    errdefer ctx.allocator.free(new_sha);
-    const new_url = try ctx.allocator.dupe(u8, url);
-    entry.preview_sha = new_sha;
-    entry.preview_url = new_url;
+    entry.preview_url = try ctx.allocator.dupe(u8, url);
     return entry.preview_url;
 }
 
@@ -1427,10 +1419,15 @@ test "preview writes need token and login together" {
     try std.testing.expectError(error.IncompletePreviewConfig, previewWritesEnabled("", "worker-bot"));
 }
 
-test "cached preview url hides when the head moves" {
-    const entry = PrState{ .number = 1, .preview_sha = "abc1234", .preview_url = "https://a.example/report.html" };
-    try std.testing.expectEqualStrings("https://a.example/report.html", cachedPreviewUrl(entry, "abc1234"));
-    try std.testing.expectEqualStrings("", cachedPreviewUrl(entry, "def5678"));
+test "only the report address of this head is shown from the cache" {
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    const url = "https://reports.thalamihq.com/dependencyReport/pr-1/" ++ sha ++ "/report.html";
+    const entry = PrState{ .number = 1, .preview_url = url };
+    try std.testing.expectEqualStrings(url, cachedPreviewUrl(entry, sha));
+    try std.testing.expectEqualStrings("", cachedPreviewUrl(entry, "89abcdef0123456789abcdef0123456789abcdef"));
+    // A state file can hold a link from another source.
+    const other = PrState{ .number = 1, .preview_url = "https://f48d014c.orchengine-zigdepends.pages.dev/report.html" };
+    try std.testing.expectEqualStrings("", cachedPreviewUrl(other, sha));
 }
 
 test "only a 40-hex digest is interpolated as a head sha" {

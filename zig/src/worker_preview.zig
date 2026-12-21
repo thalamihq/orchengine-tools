@@ -32,8 +32,8 @@ pub fn reportUrl(value: std.json.Value, number: i64, head_sha: []const u8) ?[]co
     return null;
 }
 
-/// `<prefix><number>/<head_sha><suffix>` exactly.
-fn isReportUrl(url: []const u8, number: i64, head_sha: []const u8) bool {
+/// Whether `url` is `<prefix><number>/<head_sha><suffix>` exactly.
+pub fn isReportUrl(url: []const u8, number: i64, head_sha: []const u8) bool {
     if (number <= 0 or head_sha.len == 0) return false;
     const path = mem.cutPrefix(u8, url, address_prefix) orelse return false;
     const middle = mem.cutSuffix(u8, path, address_suffix) orelse return false;
