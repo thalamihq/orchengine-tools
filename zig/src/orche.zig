@@ -121,12 +121,12 @@ fn dispatch(
     if (mem.eql(u8, command, "coverage")) return cmdCoverage(io, arena, target, environ_map);
     if (mem.eql(u8, command, "coverage-view")) return cmdCoverageView(io, arena, target, environ_map);
     if (mem.eql(u8, command, "test-audit")) return cmdTestAudit(io, arena, target, environ_map);
-    if (mem.eql(u8, command, "typecheck-js")) return runNpm(io, arena, target, &.{ "run", "typecheck:js" });
-    if (mem.eql(u8, command, "test-js")) return runNpm(io, arena, target, &.{ "run", "test:js" });
-    if (mem.eql(u8, command, "build-ui")) return runNpm(io, arena, target, &.{ "run", "build:ui" });
+    if (mem.eql(u8, command, "typecheck-js")) return runBun(io, arena, target, &.{ "run", "typecheck:js" });
+    if (mem.eql(u8, command, "test-js")) return runBun(io, arena, target, &.{ "run", "test:js" });
+    if (mem.eql(u8, command, "build-ui")) return runBun(io, arena, target, &.{ "run", "build:ui" });
     if (mem.eql(u8, command, "test-ui")) return cmdTestUi(io, arena, target, false);
     if (mem.eql(u8, command, "test-ui-update")) return cmdTestUi(io, arena, target, true);
-    if (mem.eql(u8, command, "watch-ui")) return runNpm(io, arena, target, &.{ "run", "dev:ui" });
+    if (mem.eql(u8, command, "watch-ui")) return runBun(io, arena, target, &.{ "run", "dev:ui" });
 
     std.debug.print("orche: unknown command '{s}'\n\n{s}", .{ command, usage });
     std.process.exit(2);
@@ -289,12 +289,12 @@ fn cmdTestUi(io: Io, arena: Allocator, target: []const u8, update: bool) !void {
     // Build the bundle first: `zig build` embeds whatever is in
     // frontend/static/app at compile time, and `test:ui` would otherwise swap
     // the bundle after the binary was compiled, testing the previous UI.
-    try runNpm(io, arena, target, &.{ "run", "build:ui" });
+    try runBun(io, arena, target, &.{ "run", "build:ui" });
     try run(io, &.{ "zig", "build" }, target);
     if (update) {
-        try runNpm(io, arena, target, &.{ "run", "test:ui:update" });
+        try runBun(io, arena, target, &.{ "run", "test:ui:update" });
     } else {
-        try runNpm(io, arena, target, &.{ "run", "test:ui" });
+        try runBun(io, arena, target, &.{ "run", "test:ui" });
     }
 }
 
@@ -335,10 +335,10 @@ fn runFmtCheck(io: Io, arena: Allocator, target: []const u8) !void {
     try run(io, argv.items, target);
 }
 
-fn runNpm(io: Io, arena: Allocator, target: []const u8, args: []const []const u8) !void {
+fn runBun(io: Io, arena: Allocator, target: []const u8, args: []const []const u8) !void {
     const editor = try std.Io.Dir.path.join(arena, &.{ target, "frontend" });
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.append(arena, "npm");
+    try argv.append(arena, "bun");
     try argv.appendSlice(arena, args);
     try run(io, argv.items, editor);
 }

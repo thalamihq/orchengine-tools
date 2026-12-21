@@ -32,6 +32,7 @@ Commands:
 - `e2e`, `generation-check`
 - `coverage`, `coverage-view`, `test-audit`
 - `typecheck-js`, `test-js`, `build-ui`, `test-ui`, `test-ui-update`, `watch-ui`
+  (these run the frontend's scripts with Bun, which must be on `PATH`)
 
 `orche` is Linux-only for now. The multiplatform follow-up is
 [#26](https://github.com/thalamihq/orchengine-tools/issues/26). The zlint
