@@ -16,8 +16,8 @@ const usage =
     \\commands:
     \\  lint              build/select zlint and run it on target
     \\  check             zlint findings + zdepends project findings
-    \\  verify            check, build, test, TSan, generation, e2e
-    \\  e2e               run the workflow end-to-end check
+    \\  verify            check, build, test, TSan, generation, system tests
+    \\  test-system       run the system tests
     \\  generation-check  check generated files are current
     \\  coverage          build test binaries and run kcov
     \\  coverage-view     print or open the coverage report
@@ -116,7 +116,7 @@ fn dispatch(
     if (mem.eql(u8, command, "lint")) return cmdLint(io, arena, zig_dir, target, release);
     if (mem.eql(u8, command, "check")) return cmdCheck(io, arena, zig_dir, target, release);
     if (mem.eql(u8, command, "verify")) return cmdVerify(io, arena, zig_dir, target, release);
-    if (mem.eql(u8, command, "e2e")) return cmdE2e(io, target);
+    if (mem.eql(u8, command, "test-system")) return cmdTestSystem(io, arena, target);
     if (mem.eql(u8, command, "generation-check")) return cmdGenerationCheck(io, target);
     if (mem.eql(u8, command, "coverage")) return cmdCoverage(io, arena, target, environ_map);
     if (mem.eql(u8, command, "coverage-view")) return cmdCoverageView(io, arena, target, environ_map);
@@ -186,15 +186,24 @@ fn cmdVerify(io: Io, arena: Allocator, zig_dir: []const u8, target: []const u8, 
     try run(io, &.{ "zig", "build" }, target);
     try run(io, &.{ "zig", "build", "test" }, target);
     try run(io, &.{ "zig", "build", "test", "-Dtsan=true" }, target);
-    // Generation freshness and the e2e harnesses live in the target
-    // repository's own build steps (build/system_tests.zig); the retired
-    // bash task bodies duplicated them in the tooling tarball.
+    // Generation freshness and the system tests are the target repository's own
+    // build steps.
     try run(io, &.{ "zig", "build", "generation-check" }, target);
-    try run(io, &.{ "zig", "build", "e2e" }, target);
+    try cmdTestSystem(io, arena, target);
 }
 
-fn cmdE2e(io: Io, target: []const u8) !void {
-    try run(io, &.{ "zig", "build", "e2e" }, target);
+fn cmdTestSystem(io: Io, arena: Allocator, target: []const u8) !void {
+    try run(io, &.{ "zig", "build", try systemTestStep(io, arena, target) }, target);
+}
+
+/// `test-system`, or `e2e` for a target from before the step was renamed.
+fn systemTestStep(io: Io, arena: Allocator, target: []const u8) ![]const u8 {
+    const path = try std.Io.Dir.path.join(arena, &.{ target, "build", "system_test_steps.zig" });
+    const source = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return "test-system",
+        else => return err,
+    };
+    return if (mem.find(u8, source, "\"test-system\"") != null) "test-system" else "e2e";
 }
 
 fn cmdGenerationCheck(io: Io, target: []const u8) !void {
