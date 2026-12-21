@@ -73,9 +73,9 @@ fn sigmaOf(interval: calibrate.Interval, share: f64) f64 {
 
 /// An interval joins the fit when it burned, every own model is priced and no message of
 /// unknown login could have caused the burn.
-fn usable(tally: observe.Tally, interval: calibrate.Interval) bool {
-    if (tally.foreign_count > 0 or interval.delta <= 0) return false;
-    for (tally.models.items) |model| {
+fn usableSample(sample: observe.IntervalSample) bool {
+    if (sample.foreign_count > 0 or sample.interval.delta <= 0) return false;
+    for (sample.models) |model| {
         if (!model.priced) return false;
     }
     return true;
@@ -86,13 +86,11 @@ const Picked = struct { keys: []Key, overflow: bool };
 
 /// Models with priced spend inside usable intervals, biggest spenders first (at most `max_models`).
 /// The rest are not dropped: `overflow` tells the fit to give them one shared "other" column.
-fn pickModels(arena: Allocator, messages: []const route.PoolMessage, intervals: []const calibrate.Interval) !Picked {
+fn pickModels(arena: Allocator, samples: []const observe.IntervalSample) !Picked {
     var totals: std.ArrayList(observe.ModelTotal) = .empty;
-    var tally: observe.Tally = .{};
-    for (intervals) |interval| {
-        try observe.tallyInterval(arena, &tally, messages, interval);
-        if (!usable(tally, interval)) continue;
-        for (tally.models.items) |model| try observe.addTotal(arena, &totals, model);
+    for (samples) |sample| {
+        if (!usableSample(sample)) continue;
+        for (sample.models) |model| try observe.addTotal(arena, &totals, model);
     }
     mem.sort(observe.ModelTotal, totals.items, {}, bySpend);
     var keys: std.ArrayList(Key) = .empty;
@@ -123,24 +121,22 @@ fn columnOf(keys: []const Key, overflow: bool, model: observe.ModelTotal) ?usize
 /// One row per interval that has priced own spend, burn and no message of unknown login. A model
 /// beyond `max_models` adds its spend to the "other" column, so the burn it caused is explained
 /// there instead of being charged to the fitted models.
-fn buildRows(arena: Allocator, messages: []const route.PoolMessage, intervals: []const calibrate.Interval, share: f64, picked: Picked) ![]Row {
+fn buildRows(arena: Allocator, samples: []const observe.IntervalSample, share: f64, picked: Picked) ![]Row {
     var rows: std.ArrayList(Row) = .empty;
-    var tally: observe.Tally = .{};
     const size = picked.keys.len + @intFromBool(picked.overflow);
-    for (intervals) |interval| {
-        try observe.tallyInterval(arena, &tally, messages, interval);
-        if (!usable(tally, interval)) continue;
-        const sigma = sigmaOf(interval, share);
+    for (samples) |sample| {
+        if (!usableSample(sample)) continue;
+        const sigma = sigmaOf(sample.interval, share);
         const x = try arena.alloc(f64, size);
         @memset(x, 0);
         var total: f64 = 0;
-        for (tally.models.items) |model| {
+        for (sample.models) |model| {
             const column = columnOf(picked.keys, picked.overflow, model) orelse continue;
             x[column] += model.api_usd / sigma;
             total += model.api_usd / sigma;
         }
         if (total <= 0) continue;
-        try rows.append(arena, .{ .x = x, .y = interval.delta / 100.0 * share / sigma, .total = total });
+        try rows.append(arena, .{ .x = x, .y = sample.interval.delta / 100.0 * share / sigma, .total = total });
     }
     return rows.items;
 }
@@ -295,10 +291,27 @@ fn bootstrap(arena: Allocator, problem: *Problem) ![]f64 {
 /// The joint fit over `intervals`, or null when no interval offers priced spend and burn.
 /// `share` is the plan-month fraction 100% of the observed window is worth.
 pub fn fit(arena: Allocator, messages: []const route.PoolMessage, intervals: []const calibrate.Interval, share: f64) !?Fit {
-    const picked = try pickModels(arena, messages, intervals);
+    const samples = try arena.alloc(observe.IntervalSample, intervals.len);
+    var tally: observe.Tally = .{};
+    for (intervals, samples) |interval, *slot| {
+        try observe.tallyInterval(arena, &tally, messages, interval);
+        slot.* = .{
+            .interval = interval,
+            .models = try arena.dupe(observe.ModelTotal, tally.models.items),
+            .foreign_api_usd = tally.foreign_api_usd,
+            .foreign_tokens = tally.foreign_tokens,
+            .foreign_count = tally.foreign_count,
+        };
+    }
+    return fitSamples(arena, samples, share);
+}
+
+/// Same as `fit`, over pre-aggregated `IntervalSample`s loaded from storage.
+pub fn fitSamples(arena: Allocator, samples: []const observe.IntervalSample, share: f64) !?Fit {
+    const picked = try pickModels(arena, samples);
     const keys = picked.keys;
     if (keys.len == 0) return null;
-    const rows = try buildRows(arena, messages, intervals, share, picked);
+    const rows = try buildRows(arena, samples, share, picked);
     const blended = blendedRate(rows) orelse return null;
     var problem = try Problem.init(arena, rows, blended, keys.len + @intFromBool(picked.overflow));
     problem.run(robust_passes);

@@ -94,6 +94,7 @@ export function allowanceArgs(input) {
     }
     args.push("--days", String(input.days));
   }
+  if (input.sync === true) args.push("--sync");
   return args;
 }
 

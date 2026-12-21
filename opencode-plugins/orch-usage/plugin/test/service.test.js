@@ -174,13 +174,13 @@ test("unreadable OpenCode logins fail the refresh without running the binary", a
   });
 });
 
-test("allowance runs allowance --json with provider and days", async () => {
+test("allowance runs allowance --json with provider, days and sync", async () => {
   await withFake({}, async (calls) => {
     const { service } = makeService();
-    const out = await service.allowance({ provider: "openai", days: 7 });
+    const out = await service.allowance({ provider: "openai", days: 7, sync: true });
     assert.equal(out.error, null);
     assert.equal(out.report?.pools[0]?.models[0]?.value_text, "0.12x");
-    assert.deepEqual(calls()[0]?.args, ["allowance", "--json", "--provider", "openai", "--days", "7"]);
+    assert.deepEqual(calls()[0]?.args, ["allowance", "--json", "--provider", "openai", "--days", "7", "--sync"]);
     // Allowance needs no logins on stdin.
     assert.equal(calls()[0]?.stdin, "");
   });

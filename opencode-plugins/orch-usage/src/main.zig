@@ -11,13 +11,14 @@ const Io = std.Io;
 
 const allowance = @import("allowance.zig");
 const allowance_plans = @import("allowance_plans.zig");
-const allowance_sources = @import("allowance_sources.zig");
+const allowance_store = @import("allowance_store.zig");
 const history = @import("history.zig");
 const opencode_db = @import("opencode_db.zig");
 const paths = @import("paths.zig");
 const pricing = @import("pricing.zig");
 const providers = @import("providers.zig");
 const review_cli = @import("review_cli.zig");
+const review_time = @import("review_time.zig");
 const text = @import("text.zig");
 const types = @import("types.zig");
 
@@ -29,8 +30,8 @@ const usage =
     \\              --json  --provider ID  --record (append readings to history)
     \\              --credentials-stdin (read {"credentials":[...]} from stdin
     \\              instead of opencode.db; how the server plugin passes logins)
-    \\  allowance   per-model subscription multipliers from quota history
-    \\              --json  --provider ID  --days N (default 30)
+    \\  allowance   per-model subscription multipliers and month spend from stored samples
+    \\              --json  --provider ID  --days N (default 30)  --sync (update samples first)
     \\  integrations  OpenCode integration ids the providers read
     \\              --json ({"integration_ids":[...]}); else one id per line
     \\  review      daily usage review: report, week, labels, done, history, doctor
@@ -45,6 +46,7 @@ pub const Options = struct {
     command: Command,
     json: bool = false,
     record: bool = false,
+    sync: bool = false,
     credentials_stdin: bool = false,
     provider: ?[]const u8 = null,
     days: u32 = 30,
@@ -76,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
 
     switch (options.command) {
         .help => try out.writeAll(usage),
-        .quota => try runQuota(arena, io, init.environ_map, options, out),
+        .quota => try runQuota(init.gpa, arena, io, init.environ_map, options, out),
         .allowance => try runAllowance(init.gpa, arena, io, init.environ_map, options, out),
         .import_history => try runImportHistory(arena, io, init.environ_map, options, out),
         .integrations => try runIntegrations(options, out),
@@ -115,6 +117,8 @@ fn parseOptions(arena: Allocator, args: *std.process.Args.Iterator) !Options {
             options.json = true;
         } else if (mem.eql(u8, arg, "--record")) {
             options.record = true;
+        } else if (mem.eql(u8, arg, "--sync")) {
+            options.sync = true;
         } else if (mem.eql(u8, arg, "--credentials-stdin")) {
             options.credentials_stdin = true;
         } else if (mem.eql(u8, arg, "--provider")) {
@@ -133,7 +137,7 @@ fn nowMs(io: Io) i64 {
     return @intCast(@divTrunc(Io.Clock.real.now(io).toMicroseconds(), 1000));
 }
 
-fn runQuota(arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
+fn runQuota(scratch: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
     const now_ms = nowMs(io);
     const creds = if (options.credentials_stdin)
         try readStdinCredentials(arena, io)
@@ -147,13 +151,29 @@ fn runQuota(arena: Allocator, io: Io, env: *const std.process.Environ.Map, optio
         break :blk null;
     };
     const snapshot = try providers.fetchAll(arena, io, env, creds, now_ms, options.provider, history_path);
-    if (options.record) recordSnapshot(arena, io, history_path, snapshot);
+    if (options.record) {
+        recordSnapshot(arena, io, history_path, snapshot);
+        syncAllowance(scratch, arena, io, env, history_path, now_ms);
+    }
     if (options.json) {
         try std.json.Stringify.value(snapshot, .{}, out);
         try out.writeByte('\n');
     } else {
         try text.snapshot(out, snapshot);
     }
+}
+
+/// Advance the incremental allowance store after recording readings. Like `recordSnapshot`,
+/// a failure only warns on stderr so the quota snapshot is still printed and exits 0.
+fn syncAllowance(scratch: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, history_path: ?[]const u8, now_ms: i64) void {
+    const db_path = history_path orelse return;
+    const table = pricing.PriceTable.loadLeaky(arena) catch |err| {
+        std.log.warn("allowance samples not synced: {t}", .{err});
+        return;
+    };
+    allowance_store.sync(scratch, arena, io, env, db_path, &table, now_ms) catch |err| {
+        std.log.warn("allowance samples not synced: {t}", .{err});
+    };
 }
 
 /// Append the snapshot's readings to the history. A failure only warns on
@@ -187,14 +207,17 @@ fn runIntegrations(options: Options, out: *Io.Writer) !void {
 
 fn runAllowance(scratch: Allocator, arena: Allocator, io: Io, env: *const std.process.Environ.Map, options: Options, out: *Io.Writer) !void {
     const now_ms = nowMs(io);
+    const db_path = try paths.historyDb(arena, env);
+    if (options.sync or !allowance_store.isBackfilled(arena, io, db_path)) {
+        const table = try pricing.PriceTable.loadLeaky(arena);
+        try allowance_store.sync(scratch, arena, io, env, db_path, &table, now_ms);
+    }
     const since_ms = now_ms - @as(i64, options.days) * std.time.ms_per_day;
-    const readings = try history.load(arena, io, try paths.historyDb(arena, env), since_ms);
-    const messages = try opencode_db.readMessages(arena, io, try paths.opencodeDb(arena, env), since_ms, now_ms);
-    const sourced = try allowance_sources.collect(scratch, arena, io, env, messages, .{ .since_ms = since_ms, .until_ms = now_ms });
+    const month = try review_time.localMonthKey(arena, now_ms);
+    const readings = try history.load(arena, io, db_path, since_ms);
+    const stored = try allowance_store.load(arena, io, db_path, month, since_ms, options.provider);
     const plans = try allowance_plans.load(arena, io, env);
-    const table = try pricing.PriceTable.loadLeaky(arena);
-    const estimated = try allowance.estimate(arena, readings, sourced.messages, &table, plans, now_ms, options.provider);
-    const report = try allowance_sources.annotate(arena, estimated, sourced.used);
+    const report = try allowance.estimateFromSamples(arena, readings, stored, plans, now_ms, options.provider);
     if (options.json) {
         try std.json.Stringify.value(report, .{}, out);
         try out.writeByte('\n');

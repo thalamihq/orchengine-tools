@@ -51,7 +51,7 @@ any terminal  ------------------------------------------>  orch-usage (Zig)  <- 
 | Command | Output |
 |---|---|
 | `orch-usage quota [--json] [--provider ID] [--record] [--credentials-stdin]` | `types.Snapshot` |
-| `orch-usage allowance [--json] [--provider ID] [--days N]` | `types.AllowanceReport` |
+| `orch-usage allowance [--json] [--provider ID] [--days N] [--sync]` | `types.AllowanceReport` (reads stored samples; `--sync` updates incrementally first) |
 | `orch-usage integrations [--json]` | `{"integration_ids":[...]}`: the OpenCode logins the providers use; the server plugin resolves only these |
 | `orch-usage import-history [PATH]` | imports the PR #145 `allowance-history.jsonl`; an email account becomes "Account <n>" (n counts the provider's distinct addresses in file order, no hash of the address), and when a provider has several, each gets credential id `legacy-account-<n>` so the series stay apart; re-running adds nothing |
 | `orch-usage review [report] [--day today\|yesterday\|YYYY-MM-DD \| --days N \| --week DAY] [--json] [--text] [--out FILE] [--no-save] [--no-quota] [--db PATH]` | Markdown report; `--json` is `review_types.ReviewReport`, `--text` a compact summary |
@@ -153,8 +153,10 @@ earlier request, and a 429 is always respected.
   `last_attempt_ms` and `last_ok_ms` (a database from before attempts were
   stored only has the latter). A unit inside its spacing makes no request.
 - A unit inside its spacing or cooldown shows its last good rows with
-  `Row.stale = true` and `detail_text` "cached 2m ago" (spacing) or "cached 12m
-  ago · rate limited, retry in 8m" (cooldown), and its provider stays `ok = true`.
+  `Row.stale = true` and `detail_text` recomputed as "resets in 3h 12m"
+  (spacing, falling back to "cached 2m ago" when the row has no reset time) or
+  "resets in 3h 12m · rate limited, retry in 8m" (cooldown, falling back to
+  "cached 12m ago · rate limited, retry in 8m"), and its provider stays `ok = true`.
   With no cache, or one that does not parse, it is `ok = false`: "Claude checked
   2m ago, next check in 3m" (spacing), or "Claude is rate limiting quota checks,
   retry in 8m" (cooldown). After fixing a bad login a wait of up to the spacing
@@ -246,3 +248,23 @@ The PR #145 TypeScript estimator (`feat/quota-allowance`,
    share is 12/52 of the plan month (daily and 5 h nest inside the week).
 8. The joint fit gives models beyond its limit (12) one shared "other" column, so
    their burn is explained there and not charged to the fitted models.
+
+### Incremental allowance store (`allowance_store.zig`)
+
+`orch-usage allowance` does not re-scan `opencode.db` or the Claude Code / Antigravity JSONL logs
+on every call. It keeps compact pre-aggregated state inside `history.sqlite` (same `user_version`,
+upgraded in place with `CREATE TABLE IF NOT EXISTS`):
+
+- `allowance_meta`: backfill flag, `last_sync_ms` watermark, and earliest log message timestamps
+  (`claude_log_from_ms`, `agy_log_from_ms`) so covered `opencode.db` messages stay deduplicated.
+- `allowance_intervals` + `allowance_interval_models`: closed burn intervals with per-model tallies
+  and foreign-message counts, capped at the newest 500 intervals per series.
+- `allowance_seen`: deduplicated messages from the last 48 hours for overlap dedupe, streamed
+  token deltas, and tallying newly closed intervals across sync boundaries.
+- `allowance_month_spend`: running local calendar month-to-date API list-price spend per canonical
+  `(month, provider_id, pool, credential_id)` bucket (so total MTD sums every message once).
+
+`quota --record` (and `allowance --sync`, or the first `allowance` run before backfill) advances
+the store incrementally from `last_sync_ms - 10 min`, touching only recently modified log files
+and newly completed DB rows. Default UIs and text output show the overall pool result, compact
+per-model results, and month-to-date spend without observation/methodology text.

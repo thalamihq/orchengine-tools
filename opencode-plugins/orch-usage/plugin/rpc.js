@@ -86,6 +86,9 @@ function checkAllowanceInput(value) {
   if (value.days !== undefined && (typeof value.days !== "number" || !Number.isInteger(value.days))) {
     return "days must be a whole number";
   }
+  if (value.sync !== undefined && typeof value.sync !== "boolean") {
+    return "sync must be a boolean";
+  }
   return null;
 }
 

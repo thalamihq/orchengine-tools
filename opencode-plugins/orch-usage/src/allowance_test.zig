@@ -64,7 +64,7 @@ test "check 2: the cheaper model sorts first and relatives use the baseline" {
     try std.testing.expectEqualStrings("model-a", pool.models[0].model_id);
     try expectApprox(2.0, t.modelNamed(pool, "model-b").?.relative.?, 0.15);
     try std.testing.expectEqualStrings("model-a", pool.baseline_model.?);
-    try std.testing.expectEqualStrings("$20/mo · ≈6.7× list blended · baseline model-a · observed on the monthly window", pool.summary_text);
+    try std.testing.expectEqualStrings("$20/mo · ≈6.7× list", pool.summary_text);
     try expectApprox(6.7, pool.cap_multiplier.?, 0.3);
     try expectApprox(pool.cap_multiplier.? * 20, pool.cap_usd_month.?, 1e-6);
     // The mixed last interval is the only burn the medians do not fully explain.

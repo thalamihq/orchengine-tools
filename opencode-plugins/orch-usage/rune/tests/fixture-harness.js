@@ -97,6 +97,8 @@ async function scenario(name, setup, fn) {
     const api = {
         state,
         tree: () => state.panel.render(view, props),
+        menu: () => state.pill.renderMenu(view, props),
+        window: () => state.window.render(view, { width: 640, height: 720 }),
         text: () => collectText(state.panel.render(view, props), []).join("\n"),
         press: async (text) => {
             const btn = findButtons(state.panel.render(view, props)).find((b) => String(b.props.text).indexOf(text) >= 0);
@@ -221,7 +223,42 @@ async function main() {
         assert.strictEqual(pill.tone, "danger");
     });
 
-    await scenario("the allowance view shows value_text, note, confidence, summary_text and unattributed_text as given", {
+    await scenario("compact preview and window scroll independently without observation details or summary button", {
+        rpc: (method) => {
+            if (method !== "allowance") return ok(stateOf(snapshot));
+            const report = readFixture("allowance.json");
+            report.pools[0].note = "Calibration detail. ".repeat(10);
+            return ok({ report, error: null });
+        },
+    }, async (a) => {
+        // Quota tab must not show the Summary only toggle.
+        assert(!a.text().includes("Summary only"), "Summary only button removed");
+        assert(!a.text().includes("Show all"), "Show all button removed");
+        await a.press("Allowance");
+        for (const surface of [a.menu(), a.window()]) {
+            assert(surface.children[1].props.scrollY);
+            assert(findButtons(surface.children[2]).some((b) => b.props.text === "Reload allowance"));
+        }
+        assert(!collectText(a.window(), []).includes("[Open usage window]"));
+        assert(collectText(a.menu(), []).includes("[Open usage window]"));
+        const full = a.text();
+        assert(!full.includes("Calculation details"), "no calculation details toggle");
+        assert(!full.includes("Calibration detail"), "no observation note");
+        assert(!full.includes("confidence"), "no confidence text");
+        assert(!full.includes("samples"), "no sample count text");
+        assert(full.includes("December spend") && full.includes("$42.50"), "month total shown");
+        assert(full.includes("$31.60 this month"), "pool month spend shown");
+        const preview = collectText(a.menu(), []).join("\n");
+        assert(a.menu().props.clip && preview.includes("0.12x"), preview);
+        assert(preview.includes("December spend") && preview.includes("$42.50"), preview);
+        assert(preview.includes("$31.60 this month"), preview);
+        assert(!preview.includes("Calibration detail") && !preview.includes("confidence") && !preview.includes("baseline"), preview);
+        await a.press("Reload allowance");
+        const reloadCall = a.state.rpcCalls.filter((c) => c.method === "allowance").pop();
+        assert.deepStrictEqual(reloadCall.input, { sync: true });
+    });
+
+    await scenario("the allowance view shows overall result, models and month spend without methodology", {
         rpc: (method) => (method === "allowance" ? ok(allowance) : ok(stateOf(snapshot))),
     }, async (a) => {
         await a.press("Allowance");
@@ -230,14 +267,16 @@ async function main() {
         assert.strictEqual(call.opts.timeout, 60);
         const text = a.text();
         assert(text.includes("OpenAI Plus"), text);
+        assert(text.includes("≈8.3× list ($166/mo cap)"), text);
+        assert(text.includes("December spend") && text.includes("$42.50"), text);
+        assert(text.includes("$31.60 this month"), text);
         assert(text.includes("gpt-5"));
         assert(text.includes("0.12x"), "value_text");
         assert(text.includes("not enough data"), "value_text without a multiplier");
-        assert(text.includes("high confidence · 14 samples"), text);
-        assert(text.includes("10% of burn could not be attributed"), "note");
-        assert(text.includes("Plus · $20/mo · baseline gpt-5"), "summary_text");
-        assert(text.includes("10% of burn unattributed"), "unattributed_text");
-        assert(!/hare/.test(text), "no raw share line");
+        assert(!text.includes("confidence"), "no confidence");
+        assert(!text.includes("unattributed"), "no unattributed text");
+        assert(!text.includes("could not be attributed"), "no note");
+        assert(!text.includes("baseline"), "no baseline");
         await a.press("Quota");
         assert(a.text().includes("42% left"), "back to the limits view");
     });
@@ -290,14 +329,17 @@ async function main() {
         assert(text.includes("2025-12-17 (Europe/Lisbon)"), text);
         assert(text.includes("Labels could not be read"), "notes about unreadable state files");
         assert(text.includes("Plus Weekly · Work") && text.includes("18% left ⚠") && text.includes("resets Dec 19, 15:04"), "quota lines");
-        assert(text.includes("3 sessions (+1 subagents) · $12.50"), "at a glance");
-        assert(text.includes("Active 1.5h · inactive 1h"), text);
+        assert(text.includes("Sessions\n3") && text.includes("List price\n$12.50"), "at a glance");
+        assert(text.includes("Active\n1.5h") && text.includes("Inactive 1h · Subagents 1"), text);
+        assert(text.indexOf("List price") < text.indexOf("Plus Weekly"), "summary before quota");
+        const preview = collectText(a.menu(), []).join("\n");
+        assert(preview.includes("List price") && preview.includes("Models") && !preview.includes("Top sessions"));
         assert(text.includes("13.04M input · 3075K output · 454.8M cache read"), "token split");
         assert(text.includes("Understanding 66% · Writing 2% · Fix+verify 2% · Planning 12% · Other 18%"), "category split");
         assert(text.includes("Refactor the parser") && text.includes("$9.10") && text.includes("1.1h · 3 redundant reads"), "top sessions");
         assert(text.includes("Fix CI") && text.includes("0.4h · useful"), "outcome on a session");
         assert(!text.includes("Free chat"), "sessions without value are not top sessions");
-        assert(text.includes("openai/gpt-5#high") && text.includes("useful: 1 sessions · $3.40") && text.includes("unlabeled: 1 sessions"), text);
+        assert(text.includes("openai/gpt-5#high") && text.includes("useful (1)\n$3.40") && text.includes("Unlabeled sessions: 1"), text);
         assert(text.includes("Try range reads before full-file reads"), "experiments");
         await a.press("Yesterday");
         assert.deepStrictEqual(a.state.rpcCalls.filter((c) => c.method === "review").pop().input, { day: "yesterday" });

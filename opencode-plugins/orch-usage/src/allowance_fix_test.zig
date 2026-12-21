@@ -85,7 +85,7 @@ test "fix 2: a message without a login id is unassigned when the provider has se
     try expectApprox(1.0, pool.unattributed_share, 1e-9);
     try std.testing.expect(contains(pool.note, "could not be attributed"));
     try std.testing.expectEqualStrings("100% of burn unattributed", pool.unattributed_text);
-    try std.testing.expectEqualStrings("$20/mo · observed on the monthly window", pool.summary_text);
+    try std.testing.expectEqualStrings("$20/mo", pool.summary_text);
     try std.testing.expect(t.modelNamed(pool, "model-x") == null);
 }
 

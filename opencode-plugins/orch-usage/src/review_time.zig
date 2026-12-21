@@ -55,6 +55,33 @@ pub fn addLocalDays(midnight_ms: i64, days: i32) i64 {
     return fromTm(&tm);
 }
 
+/// Local midnight of the first day of the month containing `ms`.
+pub fn startOfLocalMonth(ms: i64) i64 {
+    var tm = localTm(ms);
+    tm.tm_mday = 1;
+    tm.tm_hour = 0;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    return fromTm(&tm);
+}
+
+/// `YYYY-MM` of the local calendar month containing `ms`.
+pub fn localMonthKey(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
+    const tm = localTm(ms);
+    return arena.print("{d:0>4}-{d:0>2}", .{ unsigned(tm.tm_year + 1900), unsigned(tm.tm_mon + 1) });
+}
+
+const full_month_names = [_][]const u8{
+    "January", "February", "March",     "April",   "May",      "June",
+    "July",    "August",   "September", "October", "November", "December",
+};
+
+/// `December spend` for the local calendar month containing `ms`.
+pub fn localMonthLabel(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
+    const tm = localTm(ms);
+    return arena.print("{s} spend", .{full_month_names[unsigned(tm.tm_mon)]});
+}
+
 /// `YYYY-MM-DD` of the local day containing `ms`.
 pub fn localDayKey(arena: Allocator, ms: i64) Allocator.Error![]const u8 {
     const tm = localTm(ms);
@@ -265,6 +292,24 @@ test "zone name comes from TZ" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     try std.testing.expectEqualStrings("America/Sao_Paulo", try timezoneName(arena_state.allocator(), &env, 0));
+}
+
+fn monthTest() !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // 2026-12-01 01:00 UTC is 2026-11-30 22:00 in UTC-3 (POSIX XXX3).
+    const boundary = try parseDay("2026-11-30") + 22 * ms_per_hour;
+    try std.testing.expectEqualStrings("2026-11", try localMonthKey(arena, boundary));
+    try std.testing.expectEqualStrings("November spend", try localMonthLabel(arena, boundary));
+    const mid = try parseDay("2026-12-20") + 15 * ms_per_hour;
+    try std.testing.expectEqualStrings("2026-12", try localMonthKey(arena, mid));
+    try std.testing.expectEqualStrings("December spend", try localMonthLabel(arena, mid));
+    try std.testing.expectEqual(try parseDay("2026-12-01"), startOfLocalMonth(mid));
+}
+
+test "month keys, labels and starts follow the local time zone" {
+    try withZone("XXX3", monthTest);
 }
 
 fn isoWeekTest() !void {

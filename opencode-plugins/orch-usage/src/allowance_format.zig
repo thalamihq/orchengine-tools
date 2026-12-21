@@ -174,7 +174,25 @@ fn priceText(arena: Allocator, usd: f64) ![]const u8 {
     return arena.print("${d:.2}/mo", .{usd});
 }
 
-/// One line for the pool header: "$20/mo · baseline gpt-5.5 · observed on the 5-hour window".
+/// Month-to-date list-price spend: $0.00, $4.50, $48.20, $1.2k, $12k.
+pub fn usdSpend(arena: Allocator, usd: f64) ![]u8 {
+    if (!std.math.isFinite(usd) or usd <= 0) return arena.dupe(u8, "$0.00");
+    if (usd >= 1000) return usdCap(arena, usd);
+    return arena.print("${d:.2}", .{usd});
+}
+
+/// Overall blended multiplier and cap for a pool: "≈42× list ($4.2k/mo cap)", or "" when none.
+pub fn poolCapText(arena: Allocator, cap_usd: ?f64, cap_multiplier: ?f64) ![]const u8 {
+    const usd = cap_usd orelse return "";
+    if (!std.math.isFinite(usd) or usd <= 0) return "";
+    const cap = try usdCap(arena, usd);
+    if (cap_multiplier) |mult| {
+        return arena.print("≈{s}× list ({s}/mo cap)", .{ try number(arena, mult), cap });
+    }
+    return arena.print("{s}/mo list-price cap", .{cap});
+}
+
+/// One line for the pool header without observation details: "Plus · $20/mo · ≈14× list".
 pub fn summaryText(
     arena: Allocator,
     price: ?plans_mod.Price,
@@ -182,15 +200,15 @@ pub fn summaryText(
     cap_multiplier: ?f64,
     baseline_model: ?[]const u8,
     calibration: ?calibrate.Calibration,
-) ![]const u8 {
+) ![]u8 {
+    _ = baseline_model;
+    _ = calibration;
     var aw: Writer.Allocating = .init(arena);
     const out = &aw.writer;
     if (plan.len > 0) try out.print("{s} · ", .{try planName(arena, plan)});
     const cost = if (price) |known| try priceText(arena, known.usd) else "no plan price";
     try out.writeAll(cost);
-    if (cap_multiplier) |cap| try out.print(" · ≈{s}× list blended", .{try number(arena, cap)});
-    if (baseline_model) |model| try out.print(" · baseline {s}", .{model});
-    if (calibration) |c| try out.print(" · observed on the {s} window", .{windowName(c.observe)});
+    if (cap_multiplier) |cap| try out.print(" · ≈{s}× list", .{try number(arena, cap)});
     return aw.toOwnedSlice();
 }
 

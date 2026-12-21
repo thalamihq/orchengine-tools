@@ -184,16 +184,22 @@ pub fn rowsFromJson(arena: Allocator, json: []const u8) Allocator.Error!?[]types
     return rows;
 }
 
-/// What a rate-limited source shows at `now_ms`: its last good rows with
-/// `detail_text` "cached 12m ago · rate limited, retry in 8m", or, with no
-/// cache, a failure "Claude is rate limiting quota checks, retry in 8m".
+/// What a rate-limited source shows at `now_ms`: its last good rows, `stale`,
+/// keeping their reset countdown (`resets in ...`) when they have one plus the
+/// retry hint, or, with no cache, a failure "Claude is rate limiting quota checks, retry in 8m".
 pub fn cooldownOutcome(arena: Allocator, name: []const u8, state: State, now_ms: i64) Allocator.Error!rows_mod.Outcome {
     const retry = try rows_mod.durationText(arena, (state.retry_after_ms orelse now_ms) - now_ms);
     if (state.last_rows_json) |json| {
         if (try rowsFromJson(arena, json)) |cached| {
             const age = try rows_mod.durationText(arena, now_ms - (state.last_ok_ms orelse now_ms));
-            const detail = try arena.print("cached {s} ago · rate limited, retry in {s}", .{ age, retry });
-            for (cached) |*row| row.detail_text = detail;
+            const fallback = try arena.print("cached {s} ago · rate limited, retry in {s}", .{ age, retry });
+            for (cached) |*row| {
+                const reset = try rows_mod.resetsInText(arena, row.resets_at_ms, now_ms);
+                row.detail_text = if (reset.len > 0)
+                    try arena.print("{s} · rate limited, retry in {s}", .{ reset, retry })
+                else
+                    fallback;
+            }
             return .{ .rows = cached };
         }
     }
@@ -201,14 +207,18 @@ pub fn cooldownOutcome(arena: Allocator, name: []const u8, state: State, now_ms:
 }
 
 /// What a source shows when it was asked less than the minimum spacing ago:
-/// its last good rows, `stale`, with "cached 3m ago", or, with no usable
+/// its last good rows, `stale`, showing how long until reset (`resets in ...`)
+/// when the row has a reset time (else "cached 3m ago"), or, with no usable
 /// cache, a failure "Claude checked 2m ago, next check in 3m". Never a request.
 pub fn spacedOutcome(arena: Allocator, name: []const u8, state: State, spacing_ms: i64, now_ms: i64) Allocator.Error!rows_mod.Outcome {
     if (state.last_rows_json) |json| {
         if (try rowsFromJson(arena, json)) |cached| {
             const age = try rows_mod.durationText(arena, now_ms - (state.last_ok_ms orelse now_ms));
-            const detail = try arena.print("cached {s} ago", .{age});
-            for (cached) |*row| row.detail_text = detail;
+            const fallback = try arena.print("cached {s} ago", .{age});
+            for (cached) |*row| {
+                const reset = try rows_mod.resetsInText(arena, row.resets_at_ms, now_ms);
+                row.detail_text = if (reset.len > 0) reset else fallback;
+            }
             return .{ .rows = cached };
         }
     }
@@ -440,7 +450,7 @@ test "a server delay beats the backoff but is bounded; the cache survives" {
 
 fn sampleRows() [2]types.Row {
     return .{
-        .{ .id = "anthropic.c1.five_hour", .provider_id = "anthropic", .account = "Max", .credential_id = "c1", .plan = "max", .label = "5h", .window = .five_hour, .percent_remaining = 88.5, .resets_at_ms = 99, .value_text = "89% left", .detail_text = "resets in 1h 0m" },
+        .{ .id = "anthropic.c1.five_hour", .provider_id = "anthropic", .account = "Max", .credential_id = "c1", .plan = "max", .label = "5h", .window = .five_hour, .percent_remaining = 88.5, .resets_at_ms = 72 * minute, .value_text = "89% left", .detail_text = "resets in 1h 0m" },
         .{ .id = "anthropic.c1.weekly_fable", .provider_id = "anthropic", .pool = "weekly_fable", .label = "Fable", .window = .weekly, .value_text = "70% left" },
     };
 }
@@ -456,7 +466,8 @@ test "cooldown serves the cached rows, stale and annotated" {
     const cached = outcome.rows;
     try testing.expectEqual(@as(usize, 2), cached.len);
     for (cached) |row| try testing.expect(row.stale);
-    try testing.expectEqualStrings("cached 13m ago · rate limited, retry in 5m", cached[0].detail_text);
+    try testing.expectEqualStrings("resets in 1h 0m · rate limited, retry in 5m", cached[0].detail_text);
+    try testing.expectEqualStrings("cached 13m ago · rate limited, retry in 5m", cached[1].detail_text);
     try testing.expectEqualStrings("anthropic.c1.five_hour", cached[0].id);
     try testing.expectEqualStrings("c1", cached[0].credential_id.?);
     try testing.expectEqual(types.Window.five_hour, cached[0].window.?);
@@ -617,10 +628,9 @@ test "without usable cached rows a spaced source says when it was checked and wh
     const rows = sampleRows();
     const cached = try spacedOutcome(arena, "Claude", .{ .last_attempt_ms = 8 * minute, .last_ok_ms = 2 * minute, .last_rows_json = try rowsToJson(arena, &rows) }, 5 * minute, 10 * minute);
     try testing.expectEqual(@as(usize, 2), cached.rows.len);
-    for (cached.rows) |row| {
-        try testing.expect(row.stale);
-        try testing.expectEqualStrings("cached 8m ago", row.detail_text);
-    }
+    for (cached.rows) |row| try testing.expect(row.stale);
+    try testing.expectEqualStrings("resets in 1h 2m", cached.rows[0].detail_text);
+    try testing.expectEqualStrings("cached 8m ago", cached.rows[1].detail_text);
 }
 
 fn claimInThread(path: []const u8, key: []const u8, polls: *std.atomic.Value(u32), failures: *std.atomic.Value(u32)) void {

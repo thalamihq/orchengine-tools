@@ -31,18 +31,18 @@ test("meter clamps and ignores a missing percent", () => {
   assert.equal(meter(250), "▰▰▰▰▰▰▰▰▰▰");
 });
 
-test("allowance pools and models are drawn from the report", () => {
+test("allowance pools and models are drawn without observation details", () => {
   const { pools } = fixture("allowance.json");
   const [pool] = poolOptions(pools);
   assert.deepEqual(pool, {
     title: "OpenAI Plus",
     value: "openai:cred_1",
-    description: "Plus · $20/mo · baseline gpt-5 · 10% of burn unattributed · 10% of burn could not be attributed",
-    footer: "2 models",
+    description: "Plus · $20/mo · ≈8.3× list · $31.60 this month",
+    footer: "≈8.3× list ($166/mo cap)",
   });
   const models = modelOptions(pools[0]);
   assert.equal(models[0]?.footer, "0.12x");
-  assert.equal(models[1]?.description, "low confidence, 1 samples");
+  assert.equal("description" in (models[1] ?? {}), false);
 });
 
 test("review options draw the server's texts: quota, at a glance, top sessions, models, outcomes, ranges", () => {
