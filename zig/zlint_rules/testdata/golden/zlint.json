@@ -8,6 +8,7 @@
     "max-file-imports": ["error", { "max_imports": 0 }],
     "forbid-casts": ["error", { "allow_tests": false }],
     "mutual-type-cycles": "error",
-    "uncalled-private-function": "error"
+    "uncalled-private-function": "error",
+    "no-real-clock-in-tests": "error"
   }
 }

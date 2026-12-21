@@ -20,6 +20,10 @@ compatibility fork. Custom rules and project policy live here.
 - `forbid_casts.zig`
 - `mutual_type_cycles.zig`
 - `no_test_arena.zig`
+- `no_real_clock_in_tests.zig` — real clock reads and sleeps in `test` blocks
+  and `*_test.zig` helpers. The rule recognises fake clocks by `fake`, `mock`,
+  or `stub` in names and types, and treats `std.Io.failing` as a no-op.
+  It cannot infer the implementation of an arbitrary `std.Io`.
 - `uncalled_private_function.zig`
 - `prefer_unmanaged.zig`
 - `prefer_std_alias.zig` — canonical aliases for `std.testing`, `std.log`, and
@@ -95,8 +99,9 @@ count. The diagnostic points at the first line over the limit.
 
 ## Path options
 
-`forbid-casts` and `no-test-arena` take `allow_paths`, and `assert-density`
-baseline entries take a `file`. All three are repo-relative paths matched on
+`forbid-casts`, `no-test-arena`, and `no-real-clock-in-tests` take
+`allow_paths`, and `assert-density` baseline entries take a `file`.
+These repo-relative paths are matched on
 whole path components against the path zlint was given, after dropping a
 leading `./`. `src/ok.zig` matches `src/ok.zig`, `./src/ok.zig` and
 `/abs/repo/src/ok.zig`. When the given path does not match, the rule also
