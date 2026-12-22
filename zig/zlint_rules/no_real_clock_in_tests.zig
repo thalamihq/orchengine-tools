@@ -11,8 +11,10 @@
 //! This rule checks calls inside:
 //! - Any `test` block in any file.
 //! - Any declaration in a file whose path ends with `_test.zig`.
+//! - Any other function, when the call uses `std.testing.io`. Only tests have
+//!   it, so the function is a test helper.
 //!
-//! Non-test code in ordinary files is not reported.
+//! Other code in ordinary files is not reported.
 //!
 //! It flags:
 //! - `std.Io` clock reads and sleeps reached through `std`, directly or through
@@ -24,6 +26,8 @@
 //!   `deadline.durationFromNow(io)`.
 //!   An `io` operand is
 //!   `io`, `*_io`, `*.io` or `*.io()`.
+//! - Calls to the project functions named in `clock_helpers` that are given an
+//!   `io` operand and no fake.
 //!
 //! ### Fake clocks and limitations
 //! zlint has no type checker, so a fake is recognised only by name: a call is
@@ -32,7 +36,8 @@
 //! - A fake `std.Io` under another name (reported as real).
 //! - Method calls can be missed with unconventional I/O names.
 //! - Ambiguous waits (`deadline.wait(io)`, `Event.waitTimeout`) are ignored.
-//! - The rule does not follow calls into product code.
+//! - The rule does not follow calls into product code, so a wrapper around the
+//!   clock is reported only when `clock_helpers` names it.
 //!
 //! Off by default; enabled by `zlint.json`.
 
@@ -51,6 +56,9 @@ const ast_utils = zlint.linter.ast_utils;
 const NoRealClockInTests = @This();
 
 allow_paths: []const []const u8 = &[_][]const u8{},
+/// Project functions that read the clock or sleep through an `io` argument:
+/// a function name (`nowMs`), or one with its owners (`history.nowMs`).
+clock_helpers: []const []const u8 = &[_][]const u8{},
 
 pub const meta: Rule.Meta = .{
     .name = "no-real-clock-in-tests",
@@ -58,7 +66,7 @@ pub const meta: Rule.Meta = .{
     .default = .off,
 };
 
-const Kind = enum { read, sleep };
+const Kind = enum { read, sleep, helper };
 
 const Operation = struct {
     kind: Kind,
@@ -155,14 +163,14 @@ pub fn runOnNode(self: *const NoRealClockInTests, wrapper: NodeWrapper, ctx: *Li
         else => return,
     }
 
-    if (!isTestFile(ctx) and !ast_utils.isInTest(ctx, wrapper.idx)) return;
-
     const ast = ctx.ast();
     var buf: [1]Node.Index = undefined;
     const call = ast.fullCall(&buf, wrapper.idx) orelse return;
     const callee = call.ast.fn_expr;
 
-    const kind = classify(ctx, callee, call.ast.params) orelse return;
+    const kind = self.classify(ctx, callee, call.ast.params) orelse return;
+    if (!isTestFile(ctx) and !ast_utils.isInTest(ctx, wrapper.idx) and
+        !usesTestingIo(ctx, callee, call.ast.params)) return;
     if (self.pathAllowed(ctx)) return;
 
     const callee_span = ctx.semantic.nodeSpan(callee);
@@ -178,10 +186,28 @@ pub fn runOnNode(self: *const NoRealClockInTests, wrapper: NodeWrapper, ctx: *Li
             .{callee_text},
             .{ctx.spanN(callee)},
         )),
+        .helper => ctx.report(ctx.diagnosticf(
+            "`{s}` uses the real clock in tests; use a fake clock",
+            .{callee_text},
+            .{ctx.spanN(callee)},
+        )),
     }
 }
 
-fn classify(ctx: *LinterContext, callee: Node.Index, params: []const Node.Index) ?Kind {
+/// True when the call goes through `std.testing.io` or is given it.
+fn usesTestingIo(ctx: *LinterContext, callee: Node.Index, params: []const Node.Index) bool {
+    var buf: [128]u8 = undefined;
+    if (stdPath(ctx, callee, &buf)) |path| {
+        if (mem.startsWith(u8, path, "testing.io.")) return true;
+    }
+    for (params) |param| {
+        const path = stdPath(ctx, param, &buf) orelse continue;
+        if (mem.eql(u8, path, "testing.io")) return true;
+    }
+    return false;
+}
+
+fn classify(self: *const NoRealClockInTests, ctx: *LinterContext, callee: Node.Index, params: []const Node.Index) ?Kind {
     var buf: [128]u8 = undefined;
     if (stdPath(ctx, callee, &buf)) |path| {
         const op = std_map.get(path) orelse return null;
@@ -190,7 +216,66 @@ fn classify(ctx: *LinterContext, callee: Node.Index, params: []const Node.Index)
         }
         return op.kind;
     }
+    for (self.clock_helpers) |helper| {
+        if (namesHelper(ctx, callee, helper)) return if (usesRealIo(ctx, callee, params)) .helper else null;
+    }
     return classifyMethod(ctx, callee, params);
+}
+
+/// True when `callee` ends in the dotted path `helper`, directly or through
+/// local `const` aliases.
+fn namesHelper(ctx: *LinterContext, callee: Node.Index, helper: []const u8) bool {
+    const ast = ctx.ast();
+    var parts = mem.splitBackwardsScalar(u8, helper, '.');
+    var part = parts.first();
+    var curr = callee;
+    // Bound cyclic aliases.
+    for (0..16) |_| {
+        switch (ast.nodeTag(curr)) {
+            .field_access => {
+                const base, const field_tok = ast.nodeData(curr).node_and_token;
+                if (!mem.eql(u8, ctx.semantic.tokenSlice(field_tok), part)) return false;
+                part = parts.next() orelse return true;
+                curr = base;
+            },
+            .identifier => {
+                const is_match = mem.eql(u8, ctx.semantic.tokenSlice(ast.nodeMainToken(curr)), part);
+                if (is_match and parts.index == null) return true;
+                curr = ast_utils.resolveConstAlias(ctx, curr) orelse return false;
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
+/// True when a helper call passes an `io` and nothing in it is a test double.
+fn usesRealIo(ctx: *LinterContext, callee: Node.Index, params: []const Node.Index) bool {
+    if (looksFake(ctx, callee)) return false;
+    var has_io = false;
+    for (params) |param| {
+        if (carriesFake(ctx, param, 0)) return false;
+        if (isIoValue(ctx, param)) has_io = true;
+    }
+    return has_io;
+}
+
+/// `looksFake`, also through `&`, and through the fields of a struct literal
+/// such as `.{ .clock = &fake }`.
+fn carriesFake(ctx: *LinterContext, node: Node.Index, depth: usize) bool {
+    if (depth == 8) return false;
+    if (looksFake(ctx, node)) return true;
+    const ast = ctx.ast();
+    if (ast.nodeTag(node) == .address_of) return carriesFake(ctx, ast.nodeData(node).node, depth + 1);
+    var buf: [2]Node.Index = undefined;
+    if (ast.fullStructInit(&buf, node)) |init| {
+        for (init.ast.fields) |field| {
+            if (carriesFake(ctx, field, depth + 1)) return true;
+        }
+        return false;
+    }
+    const alias = ast_utils.resolveConstAlias(ctx, node) orelse return false;
+    return carriesFake(ctx, alias, depth + 1);
 }
 
 /// Methods on a clock value, whose type cannot be seen: recognised by the method
@@ -624,6 +709,27 @@ test NoRealClockInTests {
     , "src/helper_test.zig");
 }
 
+test "NoRealClockInTests treats a function that uses std.testing.io as test code" {
+    const t = std.testing;
+    const helpers = [_][]const u8{"nowMs"};
+    var rule_impl = NoRealClockInTests{ .clock_helpers = &helpers };
+    try support.expectFailCount(t.allocator, rule_impl.rule(),
+        \\const std = @import("std");
+        \\const testing = std.testing;
+        \\const Fixture = struct {
+        \\    fn status(self: *Fixture) !void {
+        \\        _ = history.nowMs(testing.io);
+        \\        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        \\        const io = testing.io;
+        \\        _ = std.Io.Clock.now(.awake, io);
+        \\        // Nothing here shows that this one is test code.
+        \\        _ = history.nowMs(self.io);
+        \\    }
+        \\};
+        \\
+    , 3);
+}
+
 test "NoRealClockInTests allow_paths matches whole path components" {
     const t = std.testing;
     const source =
@@ -645,4 +751,70 @@ test "NoRealClockInTests allow_paths matches whole path components" {
     for (denied) |path| {
         try support.expectFailCountAt(t.allocator, rule_impl.rule(), source, 1, path);
     }
+}
+
+test "NoRealClockInTests clock_helpers reports the named functions given a real io" {
+    const t = std.testing;
+    const helpers = [_][]const u8{ "nowMs", "clock.awakeNs", "" };
+    var rule_impl = NoRealClockInTests{ .clock_helpers = &helpers };
+
+    const source =
+        \\const std = @import("std");
+        \\const history = @import("history.zig");
+        \\const runtime = @import("runtime.zig");
+        \\const stamp = history.nowMs;
+        \\const awakeNs = runtime.clock.awakeNs;
+        \\test "helpers" {
+        \\    _ = history.nowMs(std.testing.io);
+        \\    _ = @import("history.zig").nowMs(self.io);
+        \\    _ = stamp(std.testing.io);
+        \\    _ = awakeNs(std.testing.io, null);
+        \\    _ = runtime.clock.awakeNs(std.testing.io, .{ .clock = null });
+        \\}
+        \\
+    ;
+    try support.expectFailCount(t.allocator, rule_impl.rule(), source, 5);
+    // The helpers are project names, so none is known by default.
+    var plain = NoRealClockInTests{};
+    try support.expectPass(t.allocator, plain.rule(), source);
+
+    const pass = [_][:0]const u8{
+        // Production code may use the helper.
+        \\const history = @import("history.zig");
+        \\fn run(io: std.Io) void {
+        \\    _ = history.nowMs(io);
+        \\}
+        \\
+        ,
+        // A fake anywhere in the call replaces the real clock.
+        \\const std = @import("std");
+        \\const runtime = @import("runtime.zig");
+        \\test "fakes" {
+        \\    var fake: FakeClock = .{};
+        \\    var time: FakeClock = .{};
+        \\    const env: Env = .{ .clock = &time };
+        \\    _ = runtime.clock.awakeNs(std.testing.io, &time);
+        \\    _ = runtime.clock.awakeNs(std.testing.io, .{ .clock = &fake });
+        \\    _ = runtime.clock.awakeNs(std.testing.io, env);
+        \\    _ = fake.nowMs(std.testing.io);
+        \\    _ = history.nowMs(fake.io());
+        \\}
+        \\
+        ,
+        // No `io` operand, another owner, or only part of the name.
+        \\const std = @import("std");
+        \\test "other calls" {
+        \\    _ = clock.nowMs();
+        \\    _ = recorder.awakeNs(std.testing.io);
+        \\    _ = history.notNowMs(std.testing.io);
+        \\    _ = history.nowMs.other(std.testing.io);
+        \\}
+        \\
+        ,
+    };
+    for (pass) |text| try support.expectPass(t.allocator, rule_impl.rule(), text);
+
+    const allow = [_][]const u8{"ok.zig"};
+    rule_impl.allow_paths = &allow;
+    try support.expectPassAt(t.allocator, rule_impl.rule(), source, "src/ok.zig");
 }
