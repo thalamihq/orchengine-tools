@@ -77,11 +77,8 @@ const PrState = struct {
     resolved: bool = false,
     /// Topic has been moved to the archive channel.
     archived: bool = false,
-    /// Positive preview cache: the deployed URL for `preview_sha`, fetched
-    /// from job `preview_job_id`. Only shown while the PR head still equals
-    /// `preview_sha`; a new head hides it until that head deploys.
-    preview_sha: []const u8 = "",
-    preview_job_id: i64 = 0,
+    /// Cached report link. It names its commit, so it is only shown while that
+    /// is the PR head; a new head hides it until its own report is published.
     preview_url: []const u8 = "",
 };
 
@@ -258,32 +255,30 @@ fn syncOnce(client: *std.http.Client, config: Config, init: std.process.Init) !v
 // ---------------------------------------------------------------------------
 // HTTP
 
-const RequestOptions = struct {
-    headers: std.http.Client.Request.Headers = .{},
-    extra_headers: []const std.http.Header = &.{},
-    payload: ?[]const u8 = null,
-    redirect_behavior: std.http.Client.Request.RedirectBehavior = .not_allowed,
-};
-
-fn sendRequest(ctx: Ctx, method: std.http.Method, url: []const u8, options: RequestOptions) !Reply {
+fn request(
+    ctx: Ctx,
+    method: std.http.Method,
+    url: []const u8,
+    headers: []const std.http.Header,
+    payload: ?[]const u8,
+) !Reply {
     const uri = try std.Uri.parse(url);
     var req = try ctx.http.request(method, uri, .{
-        .redirect_behavior = options.redirect_behavior,
-        .headers = options.headers,
-        .extra_headers = options.extra_headers,
+        .redirect_behavior = .not_allowed,
+        .extra_headers = headers,
     });
     defer req.deinit();
-    if (options.payload) |payload| {
-        req.transfer_encoding = .{ .content_length = payload.len };
+    if (payload) |bytes| {
+        req.transfer_encoding = .{ .content_length = bytes.len };
         var body = try req.sendBodyUnflushed(&.{});
-        try body.writer.writeAll(payload);
+        try body.writer.writeAll(bytes);
         try body.end();
         try req.connection.?.flush();
     } else {
         try req.sendBodiless();
     }
-    const redirect_buffer: []u8 = if (req.redirect_behavior == .unhandled) &.{} else try ctx.allocator.alloc(u8, 8 * 1024);
-    defer if (req.redirect_behavior != .unhandled) ctx.allocator.free(redirect_buffer);
+    const redirect_buffer = try ctx.allocator.alloc(u8, 8 * 1024);
+    defer ctx.allocator.free(redirect_buffer);
     var response = try req.receiveHead(redirect_buffer);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     try readResponseBody(ctx, &response, &out);
@@ -312,27 +307,12 @@ fn readResponseBody(ctx: Ctx, response: *std.http.Client.Response, out: *std.Io.
     };
 }
 
-fn request(
-    ctx: Ctx,
-    method: std.http.Method,
-    url: []const u8,
-    headers: []const std.http.Header,
-    payload: ?[]const u8,
-) !Reply {
-    return sendRequest(ctx, method, url, .{
-        .extra_headers = headers,
-        .payload = payload,
-    });
-}
-
 fn githubGet(ctx: Ctx, token: []const u8, url: []const u8) !Reply {
     if (token.len == 0) return error.MissingToken;
     const authorization = try mem.concat(ctx.allocator, u8, &.{ "Bearer ", token });
     // Authenticated JSON reads never follow redirects (the pattern in
     // benchmark_worker): Zig 0.17.1 replays extra_headers across hosts,
-    // so a redirect could send the token to an unrelated host. The one
-    // endpoint that legitimately redirects (job logs) is handled
-    // manually in fetchJobLogText, without auth on the second hop.
+    // so a redirect could send the token to an unrelated host.
     const reply = try request(ctx, .GET, url, &.{
         .{ .name = "Authorization", .value = authorization },
         .{ .name = "Accept", .value = "application/vnd.github+json" },
@@ -358,79 +338,6 @@ fn githubWrite(ctx: Ctx, token: []const u8, method: std.http.Method, url: []cons
     }, payload);
     if (reply.status < 200 or reply.status >= 300) return error.GithubHttpStatus;
     return reply;
-}
-
-/// A signed job-log redirect target may be followed only over HTTPS, with
-/// no userinfo, to a GitHub Actions log host: the productionresultssa*
-/// blob stores that mint these URLs, or the pipelines actions host.
-/// Anything else is refused. allow_http exists for the loopback mock in
-/// tests (which also skips the host list); production passes false.
-fn isSafeSignedLogRedirect(location: []const u8, allow_http: bool) bool {
-    const uri = std.Uri.parse(location) catch return false;
-    if (uri.user != null or uri.password != null) return false;
-    const host_component = uri.host orelse return false;
-    const host = switch (host_component) {
-        .raw, .percent_encoded => |text| text,
-    };
-    if (host.len == 0) return false;
-    if (allow_http and std.ascii.eqlIgnoreCase(uri.scheme, "http")) return true;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
-    if (std.ascii.eqlIgnoreCase(host, "pipelines.actions.githubusercontent.com")) return true;
-    const blob_prefix = "productionresultssa";
-    const blob_suffix = ".blob.core.windows.net";
-    return host.len > blob_prefix.len + blob_suffix.len and
-        std.ascii.eqlIgnoreCase(host[0..blob_prefix.len], blob_prefix) and
-        std.ascii.eqlIgnoreCase(host[host.len - blob_suffix.len ..], blob_suffix);
-}
-
-/// Fetch a job log without ever sending the token to the redirect target.
-/// Verified against Zig 0.17.1 std.http.Client: extra_headers are kept
-/// across cross-domain redirects, .headers.authorization is not cleared
-/// by redirect(), and privileged_headers are stripped cross-domain but
-/// never emitted by sendHead. So the redirect is handled manually:
-/// the authenticated hop uses .unhandled, the signed one is re-fetched
-/// with no Authorization header at all.
-fn fetchJobLogText(ctx: Ctx, token: []const u8, url: []const u8, allow_http_redirect: bool) ![]const u8 {
-    if (token.len == 0) return error.MissingToken;
-    const authorization = try mem.concat(ctx.allocator, u8, &.{ "Bearer ", token });
-    const uri = try std.Uri.parse(url);
-    var req = try ctx.http.request(.GET, uri, .{
-        .redirect_behavior = .unhandled,
-        .extra_headers = &.{
-            .{ .name = "Authorization", .value = authorization },
-            .{ .name = "Accept", .value = "application/vnd.github+json" },
-            .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
-            .{ .name = "User-Agent", .value = "orchengine-tools" },
-        },
-    });
-    defer req.deinit();
-    try req.sendBodiless();
-    var response = try req.receiveHead(&.{});
-    const status: u16 = @backingInt(response.head.status);
-    if (status >= 300 and status < 400) {
-        const location = response.head.location orelse return error.PreviewLogRedirectMissing;
-        const target = try ctx.allocator.dupe(u8, location);
-        if (!isSafeSignedLogRedirect(target, allow_http_redirect)) return error.PreviewLogRedirectUnsafe;
-        const reply = try sendRequest(ctx, .GET, target, .{
-            // Omit the default User-Agent too: std.http also emits the
-            // extra one below, and the blob host rejects duplicate
-            // User-Agent headers with a 400.
-            .headers = .{ .authorization = .omit, .user_agent = .omit },
-            .extra_headers = &.{.{ .name = "User-Agent", .value = "orchengine-tools" }},
-        });
-        if (reply.status != 200) {
-            std.log.warn("signed job log fetch failed with HTTP status {d}", .{reply.status});
-            return error.GithubHttpStatus;
-        }
-        return reply.body;
-    }
-    if (status != 200) {
-        std.log.warn("job log fetch failed with HTTP status {d}", .{status});
-        return error.GithubHttpStatus;
-    }
-    var out: std.Io.Writer.Allocating = .init(ctx.allocator);
-    try readResponseBody(ctx, &response, &out);
-    return out.written();
 }
 
 const Field = struct { name: []const u8, value: []const u8 };
@@ -595,12 +502,11 @@ fn latestReportFrom(comments: []std.json.Value) []const u8 {
 // ---------------------------------------------------------------------------
 // Official-repo dependency preview (thalamihq/orchengine only).
 //
-// CI writes the deployment URL from the preview's summarize step (in the
-// Changed files job since Dec 14, formerly the Dependency preview job); the
-// companion module (worker_preview.zig) owns the strict parsing: which run
-// belongs to this PR head, which job is the successful preview job, and
-// which URL a log line may yield. This worker owns the queries, the cache,
-// the GitHub comment upsert, and feeding the same URL to Zulip.
+// The report worker (report_worker.zig) stores the report of a PR head and links
+// it from the `Dependency report` commit status. The companion module
+// (worker_preview.zig) owns the strict parsing of that status. This worker owns
+// the query, the cache, the GitHub comment upsert, and feeding the same URL to
+// Zulip.
 
 fn isOfficialRepo(owner: []const u8, repo: []const u8) bool {
     return std.ascii.eqlIgnoreCase(owner, "thalamihq") and std.ascii.eqlIgnoreCase(repo, "orchengine");
@@ -629,86 +535,42 @@ fn isHexSha(sha: []const u8) bool {
     return true;
 }
 
-/// A positive cache entry matches only the exact (SHA, job ID) it came
-/// from. A same-SHA rerun selects a new job ID and must not hit.
-fn previewCacheMatches(entry: PrState, head_sha: []const u8, job_id: i64) bool {
-    return job_id != 0 and entry.preview_job_id == job_id and
-        entry.preview_url.len > 0 and mem.eql(u8, entry.preview_sha, head_sha);
-}
-
-/// The cached URL for this head, whatever job fetched it: the same-head
-/// link a transient selection failure may keep showing.
+/// The cached report URL, only while it belongs to this head.
 fn cachedPreviewUrl(entry: PrState, current_sha: []const u8) []const u8 {
-    if (previewCacheMatches(entry, current_sha, entry.preview_job_id)) return entry.preview_url;
-    return "";
+    return if (preview.isReportUrl(entry.preview_url, entry.number, current_sha)) entry.preview_url else "";
 }
 
-/// Select the successful preview job for the current head from the
-/// latest runs/jobs. Null when there is no such job yet. This is
-/// rechecked every cycle; only the log read below is cached.
-fn selectPreviewJob(ctx: *Ctx, config: Config, number: i64, head_sha: []const u8) !?i64 {
+/// The published report of this head, or null while there is none.
+fn fetchReportUrl(ctx: Ctx, config: Config, number: i64, head_sha: []const u8) !?[]const u8 {
     if (!isHexSha(head_sha)) return null;
-    const runs_url = try ctx.allocator.print(
-        "https://api.github.com/repos/{s}/{s}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={s}&per_page=100",
+    const url = try ctx.allocator.print(
+        "https://api.github.com/repos/{s}/{s}/commits/{s}/status?per_page=100",
         .{ config.owner, config.repo, head_sha },
     );
-    const runs_reply = try githubGet(ctx.*, config.github_token, runs_url);
-    const runs = std.json.parseFromSlice(std.json.Value, ctx.allocator, runs_reply.body, .{}) catch
+    const reply = try githubGet(ctx, config.github_token, url);
+    const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, reply.body, .{}) catch
         return error.GithubInvalidJson;
-    const run_id = preview.runId(runs.value, number, head_sha) orelse return null;
-
-    const jobs_url = try ctx.allocator.print(
-        "https://api.github.com/repos/{s}/{s}/actions/runs/{d}/jobs?filter=latest&per_page=100",
-        .{ config.owner, config.repo, run_id },
-    );
-    const jobs_reply = try githubGet(ctx.*, config.github_token, jobs_url);
-    const jobs = std.json.parseFromSlice(std.json.Value, ctx.allocator, jobs_reply.body, .{}) catch
-        return error.GithubInvalidJson;
-    return preview.jobId(jobs.value);
-}
-
-fn fetchDeploymentUrlForJob(ctx: *Ctx, config: Config, job_id: i64) !?[]const u8 {
-    const log_url = try ctx.allocator.print(
-        "https://api.github.com/repos/{s}/{s}/actions/jobs/{d}/logs",
-        .{ config.owner, config.repo, job_id },
-    );
-    const log = try fetchJobLogText(ctx.*, config.github_token, log_url, false);
-    const url = preview.deploymentUrl(log) orelse return null;
-    return if (url.len == 0) null else url;
+    return preview.reportUrl(parsed.value, number, head_sha);
 }
 
 fn resolvePreviewInner(ctx: *Ctx, config: Config, entry: *PrState, number: i64, head_sha: []const u8) ![]const u8 {
-    // A prior successful deployment at this exact head stays current
-    // until a newer same-head deployment is proven: no selected job
-    // (latest missing/failed/running) or no URL in its log keeps it.
-    // Exact-SHA gating in cachedPreviewUrl still suppresses it across
-    // a head change.
-    const job_id = (try selectPreviewJob(ctx, config, number, head_sha)) orelse return cachedPreviewUrl(entry.*, head_sha);
-    if (previewCacheMatches(entry.*, head_sha, job_id)) return entry.preview_url;
-    const url = (try fetchDeploymentUrlForJob(ctx, config, job_id)) orelse return cachedPreviewUrl(entry.*, head_sha);
-    // Assign the cache only after every allocation succeeds, so a
-    // failure cannot leave SHA/job/URL describing different attempts.
-    const new_sha = try ctx.allocator.dupe(u8, head_sha);
-    errdefer ctx.allocator.free(new_sha);
-    const new_url = try ctx.allocator.dupe(u8, url);
-    entry.preview_sha = new_sha;
-    entry.preview_url = new_url;
-    entry.preview_job_id = job_id;
+    // The publisher links a commit once, so a known link stays right.
+    const cached = cachedPreviewUrl(entry.*, head_sha);
+    if (cached.len > 0) return cached;
+    const url = (try fetchReportUrl(ctx.*, config, number, head_sha)) orelse return "";
+    entry.preview_url = try ctx.allocator.dupe(u8, url);
     return entry.preview_url;
 }
 
-/// Resolve the preview URL for this head. Never fails the caller:
-/// preview problems must not block review cards. Job selection runs
-/// every cycle; the log is fetched only when the selected (SHA, job ID)
-/// is not the cached one, and the cache is replaced only by a proven
-/// newer deployment. Any failure keeps the same-head link (and hides
-/// the link entirely when there is no same-head cache).
+/// Resolve the report URL for this head, empty while there is none. Never
+/// fails the caller: report problems must not block review cards.
 fn resolvePreview(ctx: *Ctx, config: Config, entry: *PrState, number: i64, head_sha: []const u8) []const u8 {
     return resolvePreviewInner(ctx, config, entry, number, head_sha) catch |err| {
-        std.log.warn("preview lookup for PR #{d} failed ({t})", .{ number, err });
-        return cachedPreviewUrl(entry.*, head_sha);
+        std.log.warn("report lookup for PR #{d} failed ({t})", .{ number, err });
+        return "";
     };
 }
+
 const OwnedComment = struct {
     id: i64,
     body: []const u8,
@@ -769,7 +631,7 @@ fn previewCommentBody(allocator: Allocator, head_sha: []const u8, url: []const u
         );
     }
     return allocator.print(
-        "{s}\n### Dependency report\n\nPreview pending for {s} — waiting for this commit's deployment to finish. This comment will update with the report link.",
+        "{s}\n### Dependency report\n\nPreview pending for {s}: no report is published for this commit yet. If it was refused, the `Dependency report` commit status says why. This comment will update with the report link.",
         .{ preview_marker, shortSha(head_sha) },
     );
 }
@@ -1038,16 +900,11 @@ fn runPreviewDryRun(client: *std.http.Client, config: Config, init: std.process.
         return;
     }
 
-    const selected_job = try selectPreviewJob(&ctx, config, number, head_sha);
-    const preview_url = if (selected_job) |job_id| (try fetchDeploymentUrlForJob(&ctx, config, job_id)) orelse "" else "";
-    if (selected_job) |job_id| {
-        if (preview_url.len > 0) {
-            try writeOutput(init.io, try allocator.print("preview job {d}: {s}\n", .{ job_id, preview_url }));
-        } else {
-            try writeOutput(init.io, try allocator.print("preview job {d} finished without a deployment url in its log\n", .{job_id}));
-        }
+    const preview_url = (try fetchReportUrl(ctx, config, number, head_sha)) orelse "";
+    if (preview_url.len > 0) {
+        try writeOutput(init.io, try allocator.print("dependency report: {s}\n", .{preview_url}));
     } else {
-        try writeOutput(init.io, "no finished preview deployment for this head yet\n");
+        try writeOutput(init.io, "no published dependency report for this head yet\n");
     }
 
     if (!config.preview_writes) {
@@ -1128,7 +985,7 @@ fn syncPr(ctx: *Ctx, config: Config, entries: *std.ArrayList(PrState), pr: std.j
     const checks = try checkSummary(ctx, config, sha);
     const reviews = try fetchReviews(ctx, config, number);
     const summary = reviewSummary(reviews);
-    // Official same-repo PRs resolve the preview from CI directly (the
+    // Official same-repo PRs read the report's commit status (the
     // old CI comment no longer exists there, and any historical one is
     // stale). Other repos keep the legacy comment-reading behaviour.
     const official = officialSameRepo(config, pr);
@@ -1562,17 +1419,15 @@ test "preview writes need token and login together" {
     try std.testing.expectError(error.IncompletePreviewConfig, previewWritesEnabled("", "worker-bot"));
 }
 
-test "cached preview url hides when the head moves" {
-    const entry = PrState{ .number = 1, .preview_sha = "abc1234", .preview_job_id = 9, .preview_url = "https://a.example/report.html" };
-    try std.testing.expectEqualStrings("https://a.example/report.html", cachedPreviewUrl(entry, "abc1234"));
-    try std.testing.expectEqualStrings("", cachedPreviewUrl(entry, "def5678"));
-    const no_job = PrState{ .number = 1, .preview_sha = "abc1234", .preview_url = "https://a.example/report.html" };
-    try std.testing.expectEqualStrings("", cachedPreviewUrl(no_job, "abc1234"));
-    // The log-skip match is exact: a same-SHA rerun (new job) must miss.
-    try std.testing.expect(previewCacheMatches(entry, "abc1234", 9));
-    try std.testing.expect(!previewCacheMatches(entry, "abc1234", 10));
-    try std.testing.expect(!previewCacheMatches(entry, "def5678", 9));
-    try std.testing.expect(!previewCacheMatches(entry, "abc1234", 0));
+test "only the report address of this head is shown from the cache" {
+    const sha = "0123456789abcdef0123456789abcdef01234567";
+    const url = "https://reports.thalamihq.com/dependencyReport/pr-1/" ++ sha ++ "/report.html";
+    const entry = PrState{ .number = 1, .preview_url = url };
+    try std.testing.expectEqualStrings(url, cachedPreviewUrl(entry, sha));
+    try std.testing.expectEqualStrings("", cachedPreviewUrl(entry, "89abcdef0123456789abcdef0123456789abcdef"));
+    // A state file can hold a link from another source.
+    const other = PrState{ .number = 1, .preview_url = "https://f48d014c.orchengine-zigdepends.pages.dev/report.html" };
+    try std.testing.expectEqualStrings("", cachedPreviewUrl(other, sha));
 }
 
 test "only a 40-hex digest is interpolated as a head sha" {
@@ -1664,29 +1519,6 @@ test "preview comment plan creates fresh, updates pending, and stays idempotent"
     try std.testing.expectEqual(@as(i64, 9), moved.comment_id);
 }
 
-test "signed log redirect targets are https GitHub Actions blob hosts only" {
-    try std.testing.expect(isSafeSignedLogRedirect("https://productionresultssa18.blob.core.windows.net/logs?sig=x", false));
-    try std.testing.expect(isSafeSignedLogRedirect("https://pipelines.actions.githubusercontent.com/dl", false));
-    try std.testing.expect(!isSafeSignedLogRedirect("http://productionresultssa18.blob.core.windows.net/logs", false));
-    try std.testing.expect(!isSafeSignedLogRedirect("https://evil.example/logs", false));
-    try std.testing.expect(!isSafeSignedLogRedirect("https://user@productionresultssa18.blob.core.windows.net/logs", false));
-    try std.testing.expect(!isSafeSignedLogRedirect("/relative/logs", false));
-    try std.testing.expect(isSafeSignedLogRedirect("http://127.0.0.1:9999/blob/log.txt", true));
-}
-
-// Loopback mock for fetchJobLogText: the first (authenticated) request
-// must carry the bearer token, the signed redirect follow-up must not.
-const MockLogServer = struct {
-    server: std.Io.net.Server,
-    redirect_response: []const u8,
-    log_response: []const u8,
-    first_buf: [8192]u8 = @splat(0),
-    first_len: usize = 0,
-    second_buf: [8192]u8 = @splat(0),
-    second_len: usize = 0,
-    count: usize = 0,
-};
-
 fn mockReadRequest(io: std.Io, stream: std.Io.net.Stream, buf: []u8) usize {
     var total: usize = 0;
     while (total < buf.len) {
@@ -1697,74 +1529,6 @@ fn mockReadRequest(io: std.Io, stream: std.Io.net.Stream, buf: []u8) usize {
         if (mem.find(u8, buf[0..total], "\r\n\r\n") != null) break;
     }
     return total;
-}
-
-fn mockLogServe(mock: *MockLogServer) void {
-    var threaded: std.Io.Threaded = .init_single_threaded;
-    defer threaded.deinit();
-    const io = threaded.io();
-    var stream = mock.server.accept(io) catch return;
-    defer stream.close(io);
-    mock.count = 1;
-    mock.first_len = mockReadRequest(io, stream, &mock.first_buf);
-    var writer = stream.writer(io, &.{});
-    writer.interface.writeAll(mock.redirect_response) catch return;
-    writer.interface.flush() catch return;
-    // The redirect response was already flushed above, so a failed
-    // shutdown only means the peer left early. Log it and fall through
-    // to the bounded poll for the second request instead of abandoning
-    // the mock (which would leave the client waiting on a dead server).
-    stream.shutdown(io, .send) catch |err| {
-        std.log.warn("mock redirect shutdown failed: {t}", .{err});
-    };
-    var fds = [_]std.posix.pollfd{.{ .fd = mock.server.socket.handle, .events = 1, .revents = 0 }};
-    const ready = std.posix.poll(&fds, 2000) catch 0;
-    if (ready == 0 or fds[0].revents & 1 == 0) return;
-    var stream2 = mock.server.accept(io) catch return;
-    defer stream2.close(io);
-    mock.count = 2;
-    mock.second_len = mockReadRequest(io, stream2, &mock.second_buf);
-    var writer2 = stream2.writer(io, &.{});
-    writer2.interface.writeAll(mock.log_response) catch return;
-    writer2.interface.flush() catch return;
-}
-
-test "job log fetch sends auth only to the API hop, never the blob host" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const io = std.testing.io;
-
-    var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{});
-    defer server.deinit(io);
-    const port = server.socket.address.getPort();
-
-    const log_body = "2026-01-01T00:00:00Z Dependency preview deployed: https://a.example/report.html\n";
-    const redirect_response = try allocator.print("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/blob/log.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{port});
-    const log_response = try allocator.print("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ log_body.len, log_body });
-
-    var mock: MockLogServer = .{ .server = server, .redirect_response = redirect_response, .log_response = log_response };
-    var thread = try std.Thread.spawn(.{}, mockLogServe, .{&mock});
-    var joined = false;
-    defer if (!joined) thread.join();
-
-    var client: std.http.Client = .{ .allocator = allocator, .io = io };
-    defer client.deinit();
-    const ctx = Ctx{ .allocator = allocator, .http = &client };
-    const url = try allocator.print("http://127.0.0.1:{d}/repos/o/r/actions/jobs/1/logs", .{port});
-    const body = try fetchJobLogText(ctx, "mock-token-123", url, true);
-
-    thread.join();
-    joined = true;
-
-    try std.testing.expectEqualStrings(log_body, body);
-    try std.testing.expectEqual(@as(usize, 2), mock.count);
-    const first = mock.first_buf[0..mock.first_len];
-    const second = mock.second_buf[0..mock.second_len];
-    try std.testing.expect(mem.find(u8, first, "Authorization: Bearer mock-token-123") != null);
-    try std.testing.expect(mem.find(u8, second, "Authorization") == null);
-    try std.testing.expect(mem.find(u8, second, "mock-token-123") == null);
 }
 
 const MockBrokenBodyServer = struct {

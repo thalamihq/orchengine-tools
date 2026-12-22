@@ -60,6 +60,21 @@ pub fn build(b: *std.Build) void {
     run_worker.addPassthruArgs();
     b.step("worker", "Run the PR status worker").dependOn(&run_worker.step);
 
+    const report_mod = b.createModule(.{
+        .root_source_file = b.path("src/report_worker.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const report_worker = b.addExecutable(.{
+        .name = "report-worker",
+        .root_module = report_mod,
+    });
+    b.installArtifact(report_worker);
+
+    const run_report = b.addRunArtifact(report_worker);
+    run_report.addPassthruArgs();
+    b.step("report-worker", "Run the dependency report worker").dependOn(&run_report.step);
+
     const patch_mod = b.createModule(.{
         .root_source_file = b.path("src/patch_worker.zig"),
         .target = target,
