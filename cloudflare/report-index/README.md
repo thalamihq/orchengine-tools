@@ -8,7 +8,12 @@ listings, so the Worker makes two pages from its contents:
 - `https://reports.thalamihq.com/dependencyReport/pr-<number>/`: the reports of one
   pull request, one per commit, newest first.
 
-Any other address under `/dependencyReport/` is served from the bucket. The Worker
+Any other address under `/dependencyReport/` is served from the bucket.
+
+It also serves the benchmark dashboard that `benchmark-worker` uploads:
+`/benchmarks/` and `/benchmarks/<YYYY-MM-DD>` show `benchmarks/index.html`, and
+`/benchmarks/data/history.json` is the history it reads. Nothing else under
+`/benchmarks/` is served. The Worker
 holds no key: it reads the bucket through a binding, which could also write, but
 the code only reads. Cloudflare Access asks for the GitHub login on
 `reports.thalamihq.com` before a request reaches the Worker. Access covers no other
@@ -34,10 +39,12 @@ In the Cloudflare dashboard, under **Workers & Pages**:
 3. **Edit code**: replace the code with `worker.js`, then **Deploy**.
 4. **Settings > Bindings**: an R2 bucket binding named `REPORTS` for the bucket
    `ci-reports`.
-5. **Settings > Domains & Routes**: the route
-   `reports.thalamihq.com/dependencyReport*` in the zone `thalamihq.com`.
-6. Check without a login: `https://reports.thalamihq.com/dependencyReport/` and a
-   report address must redirect to the Access login, and the bucket's **Public
-   Development URL** must be disabled.
+5. **Settings > Domains & Routes**: the routes
+   `reports.thalamihq.com/dependencyReport*` and `reports.thalamihq.com/benchmarks*`
+   in the zone `thalamihq.com`, each failing closed.
+6. Check without a login: `https://reports.thalamihq.com/dependencyReport/`,
+   `https://reports.thalamihq.com/benchmarks/` and a report address must redirect
+   to the Access login, and the bucket's **Public Development URL** must be
+   disabled.
 
 Deploy from `main`.

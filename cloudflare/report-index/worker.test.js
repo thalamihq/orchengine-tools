@@ -52,6 +52,15 @@ const objects = [
   { key: "dependencyReport/pr-7/abc/report.html", size: 1, uploaded: "2026-12-22T11:00:00Z" },
   { key: `dependencyReport/pr-<b>8</b>/${shaA}/report.html`, size: 1, uploaded: "2026-12-22T11:00:00Z" },
   { key: "uiReport/1/index.html", size: 1, uploaded: "2026-12-22T11:00:00Z" },
+  { key: "benchmarks/index.html", size: 9, uploaded: "2026-12-22T11:00:00Z", body: "<html>b</html>" },
+  {
+    key: "benchmarks/data/history.json",
+    size: 2,
+    uploaded: "2026-12-22T11:00:00Z",
+    body: "[]",
+    type: "application/json",
+  },
+  { key: "benchmarks/other.html", size: 1, uploaded: "2026-12-22T11:00:00Z" },
 ];
 
 async function get(path, env = { REPORTS: bucket(objects) }, method = "GET", headers = {}) {
@@ -135,6 +144,27 @@ describe("report index", () => {
     expect(html).toContain(`${shaA}/report.html`);
     expect(html).toContain(`${shaB}/report.html`);
     expect(html).not.toContain("Only the first part");
+  });
+
+  test("serves the benchmark dashboard for its own address and each day", async () => {
+    for (const path of ["/benchmarks/", "/benchmarks/2026-12-22", "/benchmarks/2026-12-22/", "/benchmarks/days/2026-12-22"]) {
+      const response = await get(path);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("<html>b</html>");
+    }
+    const history = await get("/benchmarks/data/history.json");
+    expect(history.headers.get("Content-Type")).toBe("application/json");
+    expect(await history.text()).toBe("[]");
+    const bare = await get("/benchmarks");
+    expect(bare.status).toBe(301);
+    expect(bare.headers.get("Location")).toBe("https://reports.thalamihq.com/benchmarks/");
+  });
+
+  test("answers nothing else under the benchmark dashboard", async () => {
+    for (const path of ["/benchmarks/other.html", "/benchmarks/2026-12-2", "/benchmarks/data/", "/benchmarks/index.html"]) {
+      expect((await get(path)).status).toBe(404);
+    }
+    expect((await get("https://report-index.example.workers.dev/benchmarks/")).status).toBe(404);
   });
 
   test("refuses other methods", async () => {
