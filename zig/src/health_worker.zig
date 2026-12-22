@@ -29,6 +29,7 @@ const Check = struct {
 
 const checks = [_]Check{
     .{ .topic = "pr-worker", .unit = "orchengine-worker.service" },
+    .{ .topic = "report-worker", .unit = "report-worker.service" },
     .{ .topic = "patch-worker", .unit = "patch-worker.timer" },
     .{ .topic = "benchmark-worker", .unit = "benchmark-worker.timer" },
 };

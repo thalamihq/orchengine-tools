@@ -502,8 +502,8 @@ fn latestReportFrom(comments: []std.json.Value) []const u8 {
 // ---------------------------------------------------------------------------
 // Official-repo dependency preview (thalamihq/orchengine only).
 //
-// The trusted publisher in thalamihq/orchengine stores the report of a PR head
-// and links it from the `Dependency report` commit status. The companion module
+// The report worker (report_worker.zig) stores the report of a PR head and links
+// it from the `Dependency report` commit status. The companion module
 // (worker_preview.zig) owns the strict parsing of that status. This worker owns
 // the query, the cache, the GitHub comment upsert, and feeding the same URL to
 // Zulip.

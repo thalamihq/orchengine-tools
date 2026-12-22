@@ -477,3 +477,67 @@ These are configurable estimates, not measurements.
   a user-defined helper with that name still triggers the debug-output rule.
   `std.debug.print` and `std.log.debug/info` are the real stdlib patterns.
 - `@ptrCast`/`catch unreachable` counts are textual and include comments/tests.
+
+## report-worker
+
+Makes the dependency report of every open `thalamihq/orchengine` pull request,
+on creation and on each push. It uploads the report to
+`https://reports.thalamihq.com/dependencyReport/pr-<number>/<commit>/report.html`
+and links it from the `Dependency report` commit status, which `pr-worker` shows
+on its cards. `src/report_worker.zig` describes the rules.
+
+It never builds or runs anything from a pull request. `zigdepends` reads the
+files in a sandbox without network, secrets, or access to the rest of the
+machine.
+
+It needs `git`, `curl` 8.3 or newer, and `bwrap`. Build it and `zigdepends` from
+`main`:
+
+```bash
+cd ~/Projects/orchengine-tools/zig
+zig build -Doptimize=safe
+install -m 755 zig-out/bin/report-worker zig-out/bin/zigdepends ~/.local/bin/
+```
+
+`~/.config/report-worker/env`, readable only by its user (`chmod 600`):
+
+```sh
+# Fine-grained token for thalamihq/orchengine only: Contents and Pull requests
+# read, Commit statuses read and write.
+GITHUB_TOKEN=
+# S3 endpoint and bucket.
+REPORT_STORE_URL=https://ACCOUNT_ID.r2.cloudflarestorage.com/ci-reports
+# Key that can read and write objects in this bucket only.
+REPORT_STORE_KEY_ID=
+REPORT_STORE_KEY_SECRET=
+```
+
+`~/.config/systemd/user/report-worker.service`:
+
+```ini
+[Unit]
+Description=OrchEngine dependency report worker
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/report-worker/env
+ExecStart=%h/.local/bin/report-worker --zigdepends %h/.local/bin/zigdepends --work-dir %h/.local/state/report-worker
+Restart=on-failure
+RestartSec=60
+Nice=10
+MemoryMax=4G
+
+[Install]
+WantedBy=default.target
+```
+
+Try it on one pull request without uploading anything or setting a status:
+
+```bash
+GITHUB_TOKEN=$(gh auth token) ~/.local/bin/report-worker --dry-run --pr 1234 \
+  --zigdepends ~/.local/bin/zigdepends --work-dir /tmp/report-worker
+```
+
+A commit that has the status is never tried again, also when its report was
+refused. A failed download or upload is retried after 5 minutes. The bucket
+deletes old reports by its own lifecycle rule; the status keeps its link.

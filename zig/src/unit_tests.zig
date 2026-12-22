@@ -11,6 +11,7 @@ test {
     _ = @import("main.zig");
     _ = @import("model.zig");
     _ = @import("report.zig");
+    _ = @import("report_worker.zig");
     _ = @import("worker.zig");
     _ = @import("worker_preview.zig");
     _ = @import("zulip.zig");

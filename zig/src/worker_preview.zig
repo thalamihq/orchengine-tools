@@ -1,16 +1,42 @@
 //! Pure parser for the PR worker's dependency-report lookup: no I/O, no
-//! allocation, fail closed (null) on malformed input. The trusted publisher in
-//! `thalamihq/orchengine` (`deploy/reports`) stores the report and links it
-//! from a commit status; this accepts that link only when it is exactly the
-//! report address of the given pull request and commit.
-//! Integration: `worker.zig` imports this; `unit_tests.zig` registers it.
+//! allocation, fail closed (null) on malformed input. `report_worker.zig` stores
+//! the report and links it from a commit status; this accepts that link only when
+//! it is exactly the report address of the given pull request and commit.
+//! The names and addresses both workers agree on are here too.
+//! Integration: both workers import this; `unit_tests.zig` registers it.
 
 const std = @import("std");
 const mem = std.mem;
+const Allocator = mem.Allocator;
 
-const status_context = "Dependency report";
-const address_prefix = "https://reports.thalamihq.com/dependencyReport/pr-";
+pub const status_context = "Dependency report";
+const site = "https://reports.thalamihq.com/";
+const key_prefix = "dependencyReport/pr-";
+const address_prefix = site ++ key_prefix;
 const address_suffix = "/report.html";
+
+/// Key of the report in the store. Caller-owned.
+pub fn allocReportKey(allocator: Allocator, number: i64, head_sha: []const u8) ![]const u8 {
+    return allocator.print(key_prefix ++ "{d}/{s}" ++ address_suffix, .{ number, head_sha });
+}
+
+/// Public address of the report. Caller-owned.
+pub fn allocReportUrl(allocator: Allocator, number: i64, head_sha: []const u8) ![]const u8 {
+    return allocator.print(address_prefix ++ "{d}/{s}" ++ address_suffix, .{ number, head_sha });
+}
+
+/// Whether a combined status has a report status, with or without a link. Null
+/// for a malformed reply.
+pub fn hasReportStatus(value: std.json.Value) ?bool {
+    if (value != .object) return null;
+    const statuses = value.object.get("statuses") orelse return null;
+    if (statuses != .array) return null;
+    for (statuses.array.items) |status| {
+        const context = stringField(status, "context") orelse return null;
+        if (mem.eql(u8, context, status_context)) return true;
+    }
+    return false;
+}
 
 /// The report link in GitHub's combined status of `head_sha`. Null while there
 /// is no status, when the publisher refused the report (a status without a
@@ -61,6 +87,31 @@ fn expectReportUrl(want: ?[]const u8, body: []const u8) !void {
         try std.testing.expectEqualStrings(url, got orelse return error.MissingUrl);
     } else {
         try std.testing.expectEqual(@as(?[]const u8, null), got);
+    }
+}
+
+test "the address the report worker links is one the PR worker accepts" {
+    const url = try allocReportUrl(std.testing.allocator, 132, test_sha);
+    defer std.testing.allocator.free(url);
+    try std.testing.expect(isReportUrl(url, 132, test_sha));
+    const key = try allocReportKey(std.testing.allocator, 132, test_sha);
+    defer std.testing.allocator.free(key);
+    try std.testing.expectEqualStrings(url[site.len..], key);
+}
+
+test "hasReportStatus counts a refused report and rejects a malformed reply" {
+    const cases = [_]struct { body: []const u8, want: ?bool }{
+        .{ .body = "{\"statuses\":[]}", .want = false },
+        .{ .body = "{\"statuses\":[{\"context\":\"Other\"}]}", .want = false },
+        .{ .body = "{\"statuses\":[{\"context\":\"Other\"},{\"context\":\"Dependency report\",\"target_url\":null}]}", .want = true },
+        .{ .body = "[]", .want = null },
+        .{ .body = "{}", .want = null },
+        .{ .body = "{\"statuses\":[7]}", .want = null },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.want, hasReportStatus(parsed.value));
     }
 }
 
