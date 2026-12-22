@@ -490,7 +490,7 @@ It never builds or runs anything from a pull request. `zigdepends` reads the
 files in a sandbox without network, secrets, or access to the rest of the
 machine.
 
-It needs `git`, `curl` 8.3 or newer, and `bwrap`. Build it and `zigdepends` from
+It needs `git`, `curl` 8.3 or newer, `prlimit`, and `bwrap`. Build it and `zigdepends` from
 `main`:
 
 ```bash
@@ -526,6 +526,7 @@ Restart=on-failure
 RestartSec=60
 Nice=10
 MemoryMax=4G
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target
@@ -539,5 +540,6 @@ GITHUB_TOKEN=$(gh auth token) ~/.local/bin/report-worker --dry-run --pr 1234 \
 ```
 
 A commit that has the status is never tried again, also when its report was
-refused. A failed download or upload is retried after 5 minutes. The bucket
+refused. A failed download or upload is retried after 5 minutes; `zigdepends`
+failing 3 times in a row on a commit refuses it. The bucket
 deletes old reports by its own lifecycle rule; the status keeps its link.

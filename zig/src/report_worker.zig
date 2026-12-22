@@ -6,7 +6,12 @@
 //! has no status yet: a new pull request, or a new push. A commit whose report
 //! was refused gets a status too, without a link, so it is not tried again. The
 //! state is always `success`: the report is informational and must not fail a
-//! pull request. Any other failure sets no status and is retried later.
+//! pull request. Any other failure sets no status and is retried later. When
+//! `zigdepends` itself fails, that can be the machine's fault too, so only the
+//! third failure in a row refuses the commit.
+//!
+//! The status belongs to a commit, so of two pull requests with the same head
+//! only one gets a report.
 //!
 //! The pull request is data. Nothing from it is built or run: `zigdepends` reads
 //! its files inside a bubblewrap sandbox that has no network, no environment
@@ -31,6 +36,13 @@ const preview = @import("worker_preview.zig");
 const api_url = "https://api.github.com/repos/thalamihq/orchengine";
 const default_remote = "https://github.com/thalamihq/orchengine.git";
 const report_bytes_max = 8 * 1024 * 1024;
+/// The repository has 16 MB in 1200 files. A tree can name one blob many times,
+/// so a small fetch can become a checkout that fills the disk.
+const checkout_bytes_max = 512 * 1024 * 1024;
+const tree_listing_bytes_max = 8 * 1024 * 1024;
+/// `zigdepends` needs about 215 MB for this repository.
+const tool_memory_arg = "--as=2147483648";
+const tool_attempts_max = 3;
 const tool_timeout_s = 15 * 60;
 const git_timeout_s = 10 * 60;
 const retry_delay_s = 5 * 60;
@@ -57,8 +69,12 @@ const Pull = struct {
 const Memory = union(enum) {
     /// The commit has its status.
     done,
-    /// The last try failed; not before this time.
-    retry_at_s: i64,
+    failed: struct {
+        /// Not before this time.
+        retry_at_s: i64,
+        /// Failures of `zigdepends` in a row.
+        tool_failures: u8,
+    },
 };
 
 const Worker = struct {
@@ -151,8 +167,10 @@ fn requireEnv(env: *const std.process.Environ.Map, name: []const u8) !void {
 
 /// Handles every head that is due. Lists again after each one, because a report
 /// takes minutes and the pull requests change meanwhile. False when something
-/// failed.
+/// failed. What is due is decided by the time the cycle started, so a commit is
+/// tried once per cycle and failing ones cannot keep the others waiting.
 fn runCycle(worker: *Worker, gpa: Allocator) bool {
+    const started_s = nowSeconds(worker.io);
     var complete = true;
     while (true) {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -162,21 +180,38 @@ fn runCycle(worker: *Worker, gpa: Allocator) bool {
             std.log.err("listing the pull requests failed: {t}", .{err});
             return false;
         };
-        const pull = nextDue(worker, pulls) orelse return complete;
+        const pull = nextDue(worker, pulls, started_s) orelse return complete;
         const outcome: Memory = if (handlePull(worker, allocator, pull)) .done else |err| blk: {
             std.log.err("#{d} at {s} failed: {t}", .{ pull.number, pull.head_sha, err });
             complete = false;
-            break :blk .{ .retry_at_s = nowSeconds(worker.io) + retry_delay_s };
+            break :blk .{ .failed = .{
+                .retry_at_s = nowSeconds(worker.io) + retry_delay_s,
+                .tool_failures = if (isToolFailure(err)) toolFailures(worker, pull.head_sha) +| 1 else 0,
+            } };
         };
         remember(&worker.memory, pull.head_sha, outcome) catch return false;
     }
 }
 
-fn nextDue(worker: *const Worker, pulls: []const Pull) ?Pull {
-    const now = nowSeconds(worker.io);
+fn toolFailures(worker: *const Worker, sha: []const u8) u8 {
+    return switch (worker.memory.get(sha) orelse return 0) {
+        .done => 0,
+        .failed => |failed| failed.tool_failures,
+    };
+}
+
+/// The errors that the commit itself may cause, by what it makes `zigdepends` do.
+fn isToolFailure(err: anyerror) bool {
+    return switch (err) {
+        error.ZigdependsFailed, error.ZigdependsTimeout, error.ZigdependsOutputTooLong => true,
+        else => false,
+    };
+}
+
+fn nextDue(worker: *const Worker, pulls: []const Pull, now_s: i64) ?Pull {
     for (pulls) |pull| {
         if (worker.config.only_pr != 0 and pull.number != worker.config.only_pr) continue;
-        if (isDue(worker.memory.get(pull.head_sha), now)) return pull;
+        if (isDue(worker.memory.get(pull.head_sha), now_s)) return pull;
     }
     return null;
 }
@@ -184,7 +219,7 @@ fn nextDue(worker: *const Worker, pulls: []const Pull) ?Pull {
 fn isDue(memory: ?Memory, now_s: i64) bool {
     return switch (memory orelse return true) {
         .done => false,
-        .retry_at_s => |time| now_s >= time,
+        .failed => |failed| now_s >= failed.retry_at_s,
     };
 }
 
@@ -205,7 +240,8 @@ fn handlePull(worker: *const Worker, allocator: Allocator, pull: Pull) !void {
     if (!worker.config.dry_run and try hasStatus(worker, allocator, pull.head_sha)) return;
 
     std.log.info("#{d} at {s}: making the report", .{ pull.number, pull.head_sha });
-    const paths = try prepareCheckouts(worker, allocator, pull);
+    const paths = try preparePaths(worker, allocator);
+    defer deleteCheckouts(worker, paths);
     if (try makeReport(worker, allocator, pull, paths)) |refusal| {
         std.log.warn("#{d} at {s}: {s}", .{ pull.number, pull.head_sha, refusal });
         return setStatus(worker, allocator, pull, refusal, null);
@@ -230,9 +266,7 @@ const Paths = struct {
     report: []const u8,
 };
 
-/// Checks out the head commit, and the commit of the base branch it started from:
-/// against the tip of the base, newer commits there would show as removals.
-fn prepareCheckouts(worker: *const Worker, allocator: Allocator, pull: Pull) !Paths {
+fn preparePaths(worker: *const Worker, allocator: Allocator) !Paths {
     const work_dir = worker.config.work_dir;
     const out = try std.Io.Dir.path.join(allocator, &.{ work_dir, "out" });
     const paths: Paths = .{
@@ -241,23 +275,74 @@ fn prepareCheckouts(worker: *const Worker, allocator: Allocator, pull: Pull) !Pa
         .out = out,
         .report = try std.Io.Dir.path.join(allocator, &.{ out, "report.html" }),
     };
+    // A run that was killed may have left them.
     const cwd = std.Io.Dir.cwd();
     for ([_][]const u8{ paths.head, paths.base, paths.out }) |path| try cwd.deleteTree(worker.io, path);
     try cwd.createDirPath(worker.io, paths.out);
+    return paths;
+}
 
+fn deleteCheckouts(worker: *const Worker, paths: Paths) void {
+    for ([_][]const u8{ paths.head, paths.base }) |path| {
+        std.Io.Dir.cwd().deleteTree(worker.io, path) catch |err|
+            std.log.warn("deleting {s} failed: {t}", .{ path, err });
+    }
+}
+
+/// Checks out the head commit, and the commit of the base branch it started from:
+/// against the tip of the base, newer commits there would show as removals. False
+/// when a checkout would be too large.
+fn checkOut(worker: *const Worker, allocator: Allocator, pull: Pull, paths: Paths) !bool {
+    return addCheckouts(worker, allocator, pull, paths) catch |err| {
+        // Git killed halfway leaves locks that fail every later command. The mirror
+        // is small, so a new one is the repair for all of them.
+        if (err == error.GitFailed or err == error.Timeout) deleteMirror(worker, allocator);
+        return err;
+    };
+}
+
+fn addCheckouts(worker: *const Worker, allocator: Allocator, pull: Pull, paths: Paths) !bool {
     _ = try git(worker, allocator, &.{ "init", "--quiet", "--bare", "." });
     _ = try git(worker, allocator, &.{ "worktree", "prune" });
+    const head_refspec = try allocator.print("+refs/pull/{d}/head:refs/report/head", .{pull.number});
+    const base_refspec = try allocator.print("+refs/heads/{s}:refs/report/base", .{pull.base_ref});
     _ = try git(worker, allocator, &.{
-        "fetch",                                                                   "--quiet",            "--no-tags",
-        "--end-of-options",                                                        worker.config.remote, try allocator.print("+refs/pull/{d}/head:refs/report/head", .{pull.number}),
-        try allocator.print("+refs/heads/{s}:refs/report/base", .{pull.base_ref}),
+        "fetch", "--quiet", "--no-tags", "--end-of-options", worker.config.remote, head_refspec, base_refspec,
     });
     const fetched = try git(worker, allocator, &.{ "rev-parse", "refs/report/head" });
     if (!mem.eql(u8, fetched, pull.head_sha)) return error.HeadMoved;
     const base_sha = try git(worker, allocator, &.{ "merge-base", "refs/report/base", "refs/report/head" });
+    for ([_][]const u8{ pull.head_sha, base_sha }) |sha| {
+        const listing = git(worker, allocator, &.{ "ls-tree", "-r", "--format=%(objectsize)", sha }) catch |err| switch (err) {
+            error.StreamTooLong => return false,
+            else => return err,
+        };
+        if (try listedBytes(listing) > checkout_bytes_max) return false;
+    }
     _ = try git(worker, allocator, &.{ "worktree", "add", "--quiet", "--detach", paths.head, pull.head_sha });
     _ = try git(worker, allocator, &.{ "worktree", "add", "--quiet", "--detach", paths.base, base_sha });
-    return paths;
+    return true;
+}
+
+/// Sum of a listing with one size per line; a submodule has `-`.
+fn listedBytes(listing: []const u8) !u64 {
+    var total: u64 = 0;
+    var lines = mem.tokenizeScalar(u8, listing, '\n');
+    while (lines.next()) |line| {
+        if (mem.eql(u8, line, "-")) continue;
+        total +|= std.fmt.parseInt(u64, line, 10) catch return error.GitInvalidListing;
+    }
+    return total;
+}
+
+fn deleteMirror(worker: *const Worker, allocator: Allocator) void {
+    const path = mirrorPath(worker, allocator) catch return;
+    std.Io.Dir.cwd().deleteTree(worker.io, path) catch |err|
+        std.log.warn("deleting {s} failed: {t}", .{ path, err });
+}
+
+fn mirrorPath(worker: *const Worker, allocator: Allocator) ![]const u8 {
+    return std.Io.Dir.path.join(allocator, &.{ worker.config.work_dir, "mirror.git" });
 }
 
 /// The settings git gets for every command, and no others: the user's own could
@@ -290,26 +375,28 @@ fn gitEnvironment(allocator: Allocator, env: *const std.process.Environ.Map, tok
 
 /// Runs git on the mirror and returns its trimmed output.
 fn git(worker: *const Worker, allocator: Allocator, args: []const []const u8) ![]const u8 {
-    const mirror = try std.Io.Dir.path.join(allocator, &.{ worker.config.work_dir, "mirror.git" });
+    const mirror = try mirrorPath(worker, allocator);
     try std.Io.Dir.cwd().createDirPath(worker.io, mirror);
     const argv = try mem.concat(allocator, []const u8, &.{ &.{"git"}, args });
     const result = try std.process.run(allocator, worker.io, .{
         .argv = argv,
         .cwd = .{ .path = mirror },
         .environ_map = worker.git_env,
-        .stdout_limit = .limited(64 * 1024),
+        .stdout_limit = .limited(tree_listing_bytes_max),
         .stderr_limit = .limited(1024 * 1024),
-        .timeout = seconds(git_timeout_s),
+        .timeout = deadline(worker.io, git_timeout_s),
     });
     if (!result.term.success()) {
-        std.log.err("git {s} {f}: {s}", .{ args[0], result.term, mem.trimEnd(u8, result.stderr, "\n") });
+        std.log.warn("git {s} {f}: {s}", .{ args[0], result.term, mem.trimEnd(u8, result.stderr, "\n") });
         return error.GitFailed;
     }
     return mem.trimEnd(u8, result.stdout, "\n");
 }
 
-fn seconds(count: i64) std.Io.Timeout {
-    return .{ .duration = .{ .raw = .fromMilliseconds(count * 1000), .clock = .awake } };
+/// For the whole run. A plain duration would start again at each output.
+fn deadline(io: std.Io, count_s: i64) std.Io.Timeout {
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(count_s * 1000), .clock = .awake } };
+    return timeout.toDeadline(io);
 }
 
 // ---------------------------------------------------------------------------
@@ -324,39 +411,47 @@ const sandbox_args = [_][]const u8{
     "/dev",      "--tmpfs",       "/tmp",
 };
 
-/// Null when the report is ready, or why there is none for this commit.
+/// Runs in the sandbox, so that one huge file fails its own report only.
+const limit_args = [_][]const u8{ "/usr/bin/prlimit", tool_memory_arg, "/zigdepends" };
+
+/// Null when the report is ready, or why this commit gets none.
 fn makeReport(worker: *const Worker, allocator: Allocator, pull: Pull, paths: Paths) !?[]const u8 {
+    if (!try checkOut(worker, allocator, pull, paths)) return "No report: the files are too large to check out";
+    runTool(worker, allocator, pull, paths) catch |err| {
+        if (!isToolFailure(err) or toolFailures(worker, pull.head_sha) + 1 < tool_attempts_max) return err;
+        // Not the commit's fault when the tool runs for no commit at all.
+        try checkSandbox(worker, allocator);
+        return "No report: zigdepends failed 3 times on this commit";
+    };
+    // The tool wrote here, so do not follow a symlink out of the sandbox.
+    const stat = try std.Io.Dir.cwd().statFile(worker.io, paths.report, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.ReportIsNotAFile;
+    return sizeRefusal(stat.size);
+}
+
+fn runTool(worker: *const Worker, allocator: Allocator, pull: Pull, paths: Paths) !void {
     const title = try allocator.print("PR {d}", .{pull.number});
-    const argv = try mem.concat(allocator, []const u8, &.{ &sandbox_args, &.{
-        "--ro-bind",     worker.config.zigdepends, "/zigdepends",
-        "--ro-bind",     paths.head,               "/head",
-        "--ro-bind",     paths.base,               "/base",
-        "--bind",        paths.out,                "/out",
-        "--chdir",       "/head",                  "/zigdepends",
-        "--diff",        "/base",                  "--title",
-        title,           "--no-open",              "--no-graph",
-        "--single-file", "-o",                     "/out",
-        ".",
-    } });
+    const binds = [_][]const u8{
+        "--ro-bind", worker.config.zigdepends, "/zigdepends", "--ro-bind", paths.head, "/head",
+        "--ro-bind", paths.base,               "/base",       "--bind",    paths.out,  "/out",
+        "--chdir",   "/head",
+    };
+    const tool_args = [_][]const u8{
+        "--diff", "/base", "--title", title, "--no-open", "--no-graph", "--single-file", "-o", "/out", ".",
+    };
     const result = std.process.run(allocator, worker.io, .{
-        .argv = argv,
+        .argv = try mem.concat(allocator, []const u8, &.{ &sandbox_args, &binds, &limit_args, &tool_args }),
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
-        .timeout = seconds(tool_timeout_s),
+        .timeout = deadline(worker.io, tool_timeout_s),
     }) catch |err| switch (err) {
-        error.Timeout => return "No report: zigdepends took longer than 15 minutes",
+        error.Timeout => return error.ZigdependsTimeout,
+        error.StreamTooLong => return error.ZigdependsOutputTooLong,
         else => return err,
     };
-    switch (result.term) {
-        .exited => |code| if (code != 0) {
-            std.log.err("zigdepends {f}: {s}", .{ result.term, mem.trimEnd(u8, result.stderr, "\n") });
-            return "No report: zigdepends failed on this commit";
-        },
-        // Killed from outside, such as by a shutdown: says nothing about the commit.
-        else => return error.ZigdependsKilled,
-    }
-    const stat = try std.Io.Dir.cwd().statFile(worker.io, paths.report, .{});
-    return sizeRefusal(stat.size);
+    if (result.term.success()) return;
+    std.log.err("zigdepends {f}: {s}", .{ result.term, mem.trimEnd(u8, result.stderr, "\n") });
+    return error.ZigdependsFailed;
 }
 
 fn sizeRefusal(size: u64) ?[]const u8 {
@@ -369,13 +464,13 @@ fn sizeRefusal(size: u64) ?[]const u8 {
 /// Later that would look like a pull request zigdepends cannot read.
 fn checkSandbox(worker: *const Worker, allocator: Allocator) !void {
     const argv = try mem.concat(allocator, []const u8, &.{ &sandbox_args, &.{
-        "--ro-bind", worker.config.zigdepends, "/zigdepends", "/zigdepends", "--help",
-    } });
+        "--ro-bind", worker.config.zigdepends, "/zigdepends",
+    }, &limit_args, &.{"--help"} });
     const result = try std.process.run(allocator, worker.io, .{
         .argv = argv,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
-        .timeout = seconds(60),
+        .timeout = deadline(worker.io, 60),
     });
     if (result.term.success()) return;
     std.log.err("zigdepends does not run in the sandbox: {f}: {s}", .{ result.term, mem.trimEnd(u8, result.stderr, "\n") });
@@ -521,12 +616,18 @@ test "a commit is due once, and again only after a failure and a pause" {
     defer arena.deinit();
     var memory: std.StringHashMap(Memory) = .init(arena.allocator());
     try testing.expect(isDue(memory.get(test_sha), 0));
-    try remember(&memory, test_sha, .{ .retry_at_s = 300 });
+    try remember(&memory, test_sha, .{ .failed = .{ .retry_at_s = 300, .tool_failures = 0 } });
     try testing.expect(!isDue(memory.get(test_sha), 299));
     try testing.expect(isDue(memory.get(test_sha), 300));
     try remember(&memory, test_sha, .done);
     try testing.expect(!isDue(memory.get(test_sha), 1_000_000));
     try testing.expectEqual(1, memory.count());
+}
+
+test "listedBytes adds the sizes and skips submodules" {
+    try testing.expectEqual(0, try listedBytes(""));
+    try testing.expectEqual(12, try listedBytes("5\n-\n7\n"));
+    try testing.expectError(error.GitInvalidListing, listedBytes("x"));
 }
 
 test "sizeRefusal accepts up to 8 MiB" {
@@ -613,7 +714,7 @@ const GitFixture = struct {
     }
 };
 
-test "prepareCheckouts compares with the fork point and follows no symlink" {
+test "checkOut compares with the fork point and follows no symlink" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     // SAFETY: init sets every field before any use.
@@ -624,7 +725,8 @@ test "prepareCheckouts compares with the fork point and follows no symlink" {
     const pull: Pull = .{ .number = 7, .head_sha = head, .base_ref = "main" };
     // Twice: the second one replaces the checkouts of the first.
     for (0..2) |_| {
-        const paths = try prepareCheckouts(&fixture.worker, arena.allocator(), pull);
+        const paths = try preparePaths(&fixture.worker, arena.allocator());
+        try testing.expect(try checkOut(&fixture.worker, arena.allocator(), pull, paths));
         try testing.expectEqualStrings("new\n", try fixture.read(paths.head, "new.zig"));
         try testing.expectEqualStrings("/etc/passwd", try fixture.read(paths.head, "link.zig"));
         try testing.expectEqualStrings("old\n", try fixture.read(paths.base, "old.zig"));
@@ -633,7 +735,7 @@ test "prepareCheckouts compares with the fork point and follows no symlink" {
     }
 }
 
-test "prepareCheckouts refuses a commit that is no longer the head" {
+test "checkOut refuses a commit that is no longer the head" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     // SAFETY: init sets every field before any use.
@@ -641,5 +743,29 @@ test "prepareCheckouts refuses a commit that is no longer the head" {
     _ = try fixture.init(&arena);
     defer fixture.tmp.cleanup();
     const pull: Pull = .{ .number = 7, .head_sha = test_sha, .base_ref = "main" };
-    try testing.expectError(error.HeadMoved, prepareCheckouts(&fixture.worker, arena.allocator(), pull));
+    const paths = try preparePaths(&fixture.worker, arena.allocator());
+    try testing.expectError(error.HeadMoved, checkOut(&fixture.worker, arena.allocator(), pull, paths));
+}
+
+test "checkOut works again after git was killed halfway" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // SAFETY: init sets every field before any use.
+    var fixture: GitFixture = undefined;
+    const head = try fixture.init(&arena);
+    defer fixture.tmp.cleanup();
+    const pull: Pull = .{ .number = 7, .head_sha = head, .base_ref = "main" };
+    _ = try checkOut(&fixture.worker, arena.allocator(), pull, try preparePaths(&fixture.worker, arena.allocator()));
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "work/mirror.git/worktrees/head/locked", .data = "initializing" });
+
+    const paths = try preparePaths(&fixture.worker, arena.allocator());
+    try testing.expectError(error.GitFailed, checkOut(&fixture.worker, arena.allocator(), pull, paths));
+    try testing.expect(try checkOut(&fixture.worker, arena.allocator(), pull, try preparePaths(&fixture.worker, arena.allocator())));
+}
+
+test "only failures of the tool can be the commit's fault" {
+    for ([_]anyerror{ error.ZigdependsFailed, error.ZigdependsTimeout, error.ZigdependsOutputTooLong }) |err|
+        try testing.expect(isToolFailure(err));
+    for ([_]anyerror{ error.GitFailed, error.HttpRequestFailed, error.SandboxUnavailable }) |err|
+        try testing.expect(!isToolFailure(err));
 }
