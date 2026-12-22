@@ -1,0 +1,57 @@
+[
+  {
+    "timestamp": "2026-12-01T23:28:40.904Z",
+    "commit": "c5c65f46",
+    "runner": "linux-x64",
+    "benchmarks": [
+      {
+        "name": "a",
+        "unit": "ms",
+        "value": 3325
+      },
+      {
+        "name": "b",
+        "unit": "MB",
+        "value": 223.865
+      },
+      {
+        "name": "c",
+        "unit": "s",
+        "value": 0.1
+      },
+      {
+        "name": "d",
+        "unit": "x",
+        "value": -2.5e-07
+      },
+      {
+        "name": "e",
+        "unit": "x",
+        "value": 1e+20
+      }
+    ],
+    "postgres": {
+      "cpu": "Intel \u2605 caf\u00e9 \ud83d\ude00",
+      "pass": true,
+      "skip": false,
+      "none": null,
+      "rates": [],
+      "meta": {},
+      "nested": {
+        "deep": [
+          [
+            1,
+            2
+          ],
+          [
+            3.0,
+            {
+              "k": "tab\there \"q\" back\\slash \u007f"
+            }
+          ]
+        ]
+      }
+    },
+    "run_id": "48200000001"
+  }
+]
