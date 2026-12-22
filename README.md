@@ -8,6 +8,8 @@ Tooling for Zig repositories and OpenCode, originally built for
   filtering, allocator/Io capability tags, field read/write ownership signals,
   and a technical-debt HTML report for Zig code.
 - [`opencode-plugins/`](opencode-plugins/README.md) — OpenCode plugins and CLIs.
+- [`cloudflare/report-index/`](cloudflare/report-index/README.md) — the
+  Cloudflare Worker that lists the CI reports at `reports.thalamihq.com`.
 - [`mcp/`](mcp/README.md) — MCP servers, including `acp-mcp-bridge` for
   delegating between OpenCode and Antigravity over ACP.
 

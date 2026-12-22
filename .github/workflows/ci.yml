@@ -26,6 +26,14 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  report-index:
+    name: Report index
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun test cloudflare/report-index
+
   zig:
     name: Zig
     runs-on: ubuntu-latest
