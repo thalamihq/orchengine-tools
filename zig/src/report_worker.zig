@@ -39,6 +39,8 @@ const report_bytes_max = 8 * 1024 * 1024;
 /// The repository has 16 MB in 1200 files. A tree can name one blob many times,
 /// so a small fetch can become a checkout that fills the disk.
 const checkout_bytes_max = 512 * 1024 * 1024;
+/// Each file costs a disk block, however small it is.
+const checkout_files_max = 100_000;
 const tree_listing_bytes_max = 8 * 1024 * 1024;
 /// `zigdepends` needs about 215 MB for this repository.
 const tool_memory_arg = "--as=2147483648";
@@ -200,6 +202,12 @@ fn toolFailures(worker: *const Worker, sha: []const u8) u8 {
     };
 }
 
+/// Whether this failure, after `earlier` failures of the tool in a row, is the
+/// one that refuses the commit.
+fn refusesCommit(err: anyerror, earlier: u8) bool {
+    return isToolFailure(err) and earlier >= tool_attempts_max - 1;
+}
+
 /// The errors that the commit itself may cause, by what it makes `zigdepends` do.
 fn isToolFailure(err: anyerror) bool {
     return switch (err) {
@@ -317,22 +325,26 @@ fn addCheckouts(worker: *const Worker, allocator: Allocator, pull: Pull, paths: 
             error.StreamTooLong => return false,
             else => return err,
         };
-        if (try listedBytes(listing) > checkout_bytes_max) return false;
+        if (try isTooLarge(listing)) return false;
     }
     _ = try git(worker, allocator, &.{ "worktree", "add", "--quiet", "--detach", paths.head, pull.head_sha });
     _ = try git(worker, allocator, &.{ "worktree", "add", "--quiet", "--detach", paths.base, base_sha });
     return true;
 }
 
-/// Sum of a listing with one size per line; a submodule has `-`.
-fn listedBytes(listing: []const u8) !u64 {
-    var total: u64 = 0;
+/// Whether the files of a listing with one size per line are too many or too
+/// large to check out; a submodule has `-`.
+fn isTooLarge(listing: []const u8) !bool {
+    var bytes: u64 = 0;
+    var files: u32 = 0;
     var lines = mem.tokenizeScalar(u8, listing, '\n');
     while (lines.next()) |line| {
         if (mem.eql(u8, line, "-")) continue;
-        total +|= std.fmt.parseInt(u64, line, 10) catch return error.GitInvalidListing;
+        bytes +|= std.fmt.parseInt(u64, line, 10) catch return error.GitInvalidListing;
+        files +|= 1;
+        if (bytes > checkout_bytes_max or files > checkout_files_max) return true;
     }
-    return total;
+    return false;
 }
 
 fn deleteMirror(worker: *const Worker, allocator: Allocator) void {
@@ -418,7 +430,7 @@ const limit_args = [_][]const u8{ "/usr/bin/prlimit", tool_memory_arg, "/zigdepe
 fn makeReport(worker: *const Worker, allocator: Allocator, pull: Pull, paths: Paths) !?[]const u8 {
     if (!try checkOut(worker, allocator, pull, paths)) return "No report: the files are too large to check out";
     runTool(worker, allocator, pull, paths) catch |err| {
-        if (!isToolFailure(err) or toolFailures(worker, pull.head_sha) + 1 < tool_attempts_max) return err;
+        if (!refusesCommit(err, toolFailures(worker, pull.head_sha))) return err;
         // Not the commit's fault when the tool runs for no commit at all.
         try checkSandbox(worker, allocator);
         return "No report: zigdepends failed 3 times on this commit";
@@ -624,10 +636,16 @@ test "a commit is due once, and again only after a failure and a pause" {
     try testing.expectEqual(1, memory.count());
 }
 
-test "listedBytes adds the sizes and skips submodules" {
-    try testing.expectEqual(0, try listedBytes(""));
-    try testing.expectEqual(12, try listedBytes("5\n-\n7\n"));
-    try testing.expectError(error.GitInvalidListing, listedBytes("x"));
+test "isTooLarge caps the bytes and the number of files" {
+    try testing.expect(!try isTooLarge(""));
+    try testing.expect(!try isTooLarge("5\n-\n7\n"));
+    try testing.expect(!try isTooLarge("536870912\n"));
+    try testing.expect(try isTooLarge("536870912\n1\n"));
+    const lines: [checkout_files_max + 1][2]u8 = @splat("0\n".*);
+    const files = mem.asBytes(&lines);
+    try testing.expect(!try isTooLarge(files[0 .. files.len - 2]));
+    try testing.expect(try isTooLarge(files));
+    try testing.expectError(error.GitInvalidListing, isTooLarge("x"));
 }
 
 test "sizeRefusal accepts up to 8 MiB" {
@@ -761,6 +779,13 @@ test "checkOut works again after git was killed halfway" {
     const paths = try preparePaths(&fixture.worker, arena.allocator());
     try testing.expectError(error.GitFailed, checkOut(&fixture.worker, arena.allocator(), pull, paths));
     try testing.expect(try checkOut(&fixture.worker, arena.allocator(), pull, try preparePaths(&fixture.worker, arena.allocator())));
+}
+
+test "only the third failure of the tool in a row refuses a commit" {
+    try testing.expect(!refusesCommit(error.ZigdependsFailed, 0));
+    try testing.expect(!refusesCommit(error.ZigdependsTimeout, 1));
+    try testing.expect(refusesCommit(error.ZigdependsFailed, 2));
+    try testing.expect(!refusesCommit(error.GitFailed, 2));
 }
 
 test "only failures of the tool can be the commit's fault" {
