@@ -103,7 +103,7 @@ pub fn build(b: *std.Build) void {
 
     const run_bench = b.addRunArtifact(bench_worker);
     run_bench.addPassthruArgs();
-    b.step("benchmark-worker", "Run the benchmark summary worker").dependOn(&run_bench.step);
+    b.step("benchmark-worker", "Run the benchmark publish and summary worker").dependOn(&run_bench.step);
 
     const health_mod = b.createModule(.{
         .root_source_file = b.path("src/health_worker.zig"),

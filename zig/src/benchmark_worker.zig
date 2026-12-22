@@ -1,13 +1,37 @@
-//! Benchmark worker (Pickle · Benchmark Intern): posts nightly benchmark
-//! summaries to the `#benchmarks` Zulip stream.
+//! Benchmark worker (Pickle · Benchmark Intern): records nightly benchmark
+//! runs, publishes the dashboard, and posts summaries to the `#benchmarks`
+//! Zulip stream.
 //!
-//! Runs on the PC (systemd user timer), polls `orchengine-benchmarks`
-//! `data/history.json` via the GitHub contents API, and posts each new
-//! entry as the first message of its own per-run topic (`formatTopic`).
+//! Runs on the PC (systemd user timer, every 15 minutes). The secrets that
+//! write the history and the dashboard live here, not in CI. Each tick:
 //!
-//! State (`{"last_timestamp", "last_missing_report_for", "last_failed_run_id"}`;
-//! the markers are null until checkpointed, and legacy files without them
-//! parse as null):
+//! 1. Publish. The `benchmark.yml` workflow hands its merged results over in
+//!    the log of its `Hand over the benchmark results` job, as one line
+//!    `benchmark-results-base64: <base64>`. For each completed scheduled or
+//!    manual run on `main` of thalamihq/orchengine, oldest first, that the
+//!    history lacks (or has without `postgres`, which a re-run can add), the
+//!    worker downloads that job's log, decodes the results and validates them
+//!    strictly (`validateResults`: the dashboard renders them as HTML). A run
+//!    whose results are refused is remembered and never tried again; a run
+//!    without the job (older runs) is skipped. Accepted results become a
+//!    history entry with `run_id` and `workflow_run_url` from the API
+//!    (`recordRun`: append, or replace in place when only the new one has
+//!    `postgres`), written as Python `json.dumps(indent=2)` would, and
+//!    committed to `orchengine-benchmarks` `data/history.json` with one
+//!    contents-API commit per run. A conflicting commit stops this tick; the
+//!    next tick retries. When the history or `index.html` blob differs from
+//!    the pair last published, both are uploaded to the report store under
+//!    `benchmarks/`, served at `dashboard_url`.
+//! 2. Summaries. Posts each new history entry as the first message of its
+//!    own per-run topic (`formatTopic`), then the failure and stale reports.
+//!
+//! The log download follows GitHub's redirect to its storage host without
+//! the Authorization header, so the token never leaves api.github.com.
+//!
+//! State (`{"last_timestamp", "last_missing_report_for", "last_failed_run_id",
+//! "refused_run_ids", "dashboard_history_sha", "dashboard_index_sha"}`; the
+//! markers are null until checkpointed, and older files without them parse
+//! as null):
 //!   * No cursor: bootstrap at the latest entry, post no summaries. The
 //!     failed-run and stale checks below still apply.
 //!   * Otherwise replay entries after the cursor in order, checkpointing
@@ -21,8 +45,7 @@
 //!     `missing_report_after_sec` (48h): post one missing-benchmark
 //!     report and checkpoint the marker, so a disabled or stalled nightly
 //!     reports once per stale episode instead of staying silent.
-//!   * Rollback: pre-change binaries reject the extra field
-//!     (`InvalidState` every tick) until it is stripped by hand.
+//!   * Unknown fields are ignored, so an older binary still reads the file.
 //!
 //! State writes are atomic (tmp file + rename) under an exclusive
 //! `<state>.lock`; a tick that cannot take the lock skips. Posting is
@@ -31,21 +54,43 @@
 //! offers no server-side idempotency key, so checkpointing immediately
 //! after each post bounds the window to one entry.
 //!
-//! Config (env): GITHUB_TOKEN, ZULIP_SERVER, ZULIP_EMAIL, ZULIP_API_KEY
-//! Flags: --state FILE, --check-only
+//! Config (env): GITHUB_TOKEN (thalamihq/orchengine Actions read,
+//! thalamihq/orchengine-benchmarks Contents read and write), ZULIP_SERVER,
+//! ZULIP_EMAIL, ZULIP_API_KEY, REPORT_STORE_URL (https://HOST/BUCKET),
+//! REPORT_STORE_KEY_ID, REPORT_STORE_KEY_SECRET (not needed by --check-only)
+//! Flags: --state FILE, --check-only (reads only: no commit, upload, post or
+//! state write; prints what it would do)
 
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const zulip = @import("zulip.zig");
 
-const history_url = "https://api.github.com/repos/thalamihq/orchengine-benchmarks/contents/data/history.json";
+const orchengine_api_url = "https://api.github.com/repos/thalamihq/orchengine";
+const benchmarks_contents_url = "https://api.github.com/repos/thalamihq/orchengine-benchmarks/contents/";
+const history_path = "data/history.json";
+const index_path = "index.html";
 /// Raw contents media type: returns the file bytes directly instead of the
 /// base64 `content` field, which the contents API only supports up to 1 MB.
 const history_accept = "application/vnd.github.raw+json";
-const workflow_runs_api_url = "https://api.github.com/repos/thalamihq/orchengine/actions/workflows/benchmark.yml/runs?branch=main&per_page=20";
+/// Object media type: the file's metadata (its blob `sha`) for files up to
+/// 100 MB; the default media type refuses files over 1 MB.
+const object_accept = "application/vnd.github.object+json";
+const workflow_runs_api_url = orchengine_api_url ++ "/actions/workflows/benchmark.yml/runs?branch=main&per_page=20";
 const github_json_accept = "application/vnd.github+json";
-const dashboard_url = "https://orchengine-benchmarks.pages.dev/";
+const dashboard_url = "https://reports.thalamihq.com/benchmarks/";
+/// Report-store key prefix that `dashboard_url` serves.
+const dashboard_key_prefix = "benchmarks/";
+/// The workflow job whose log carries the results, and the line it prints.
+const handover_job_name = "Hand over the benchmark results";
+const results_marker = "benchmark-results-base64: ";
+const log_bytes_max = 4 * 1024 * 1024;
+const results_bytes_max = 1024 * 1024;
+const benchmarks_max = 1000;
+const results_string_len_max = 300;
+const results_depth_max = 6;
+/// Refused runs remembered; the run listing only reaches 20 runs back.
+const refused_runs_kept = 50;
 /// Honest fallback link for historical entries that carry no source-run
 /// provenance: the workflow's run listing, not some specific run.
 const workflow_runs_url = "https://github.com/thalamihq/orchengine/actions/workflows/benchmark.yml";
@@ -59,6 +104,19 @@ const Config = struct {
     github_token: []const u8,
     state_path: []const u8,
     check_only: bool = false,
+    /// Report store base URL, https://HOST/BUCKET without a trailing slash.
+    store_url: []const u8 = "",
+    /// The process environment; curl reads the store keys from it by name,
+    /// so they are never in an argument list.
+    env: ?*const std.process.Environ.Map = null,
+};
+
+/// What every publish step needs.
+const Ctx = struct {
+    allocator: Allocator,
+    io: std.Io,
+    client: *std.http.Client,
+    config: Config,
 };
 
 const Bench = struct {
@@ -70,7 +128,8 @@ const Bench = struct {
 const HistoryEntry = struct {
     timestamp: []const u8,
     commit: []const u8,
-    runner: []const u8,
+    /// Empty when the results named no runner; `formatTopic` omits it.
+    runner: []const u8 = "",
     zig_version: []const u8 = "",
     /// Recorded by the publisher; null on historical entries, which fall
     /// back to the workflow listing in `formatSummary`.
@@ -88,10 +147,19 @@ const WorkflowRun = struct {
     head_sha: []const u8 = "",
     created_at: []const u8 = "",
     html_url: []const u8 = "",
+    event: []const u8 = "",
+    head_branch: ?[]const u8 = null,
+    head_repository: ?struct { full_name: []const u8 = "" } = null,
 };
 
 const WorkflowRunsResponse = struct {
     workflow_runs: []const WorkflowRun = &.{},
+};
+
+/// A file of `orchengine-benchmarks` main: its blob sha and its bytes.
+const Blob = struct {
+    sha: []const u8,
+    bytes: []const u8,
 };
 
 const State = struct {
@@ -102,6 +170,13 @@ const State = struct {
     /// Newest failed workflow run id already reported (null in legacy
     /// state files).
     last_failed_run_id: ?i64 = null,
+    /// Runs whose results were refused, newest last, at most
+    /// `refused_runs_kept`; never tried again.
+    refused_run_ids: ?[]const i64 = null,
+    /// Blob shas of the history and `index.html` last uploaded to the
+    /// report store; null until the first upload.
+    dashboard_history_sha: ?[]const u8 = null,
+    dashboard_index_sha: ?[]const u8 = null,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -134,44 +209,60 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     var client: std.http.Client = .{ .allocator = allocator, .io = io };
     defer client.deinit();
     const zclient: zulip.Client = .{ .allocator = allocator, .http = &client, .config = config.zulip };
+    const ctx: Ctx = .{ .allocator = allocator, .io = io, .client = &client, .config = config };
 
-    const entries = try fetchHistory(allocator, &client, config.github_token);
+    // A corrupt state file is a hard error here, before anything is
+    // committed or posted, so no marker is silently reset and overwritten.
+    var state: State = try loadState(allocator, io, config.state_path) orelse .{ .last_timestamp = "" };
+
+    const workflow_runs = try fetchWorkflowRuns(allocator, &client, config.github_token);
+    var history = try fetchBlob(ctx, history_path);
+
+    // Publish first, so a run recorded now gets its summary in this tick.
+    // Any other publish failure still lets the summaries run, then fails
+    // the tick so the timer unit shows it.
+    var publish_error: ?anyerror = null;
+    publish(ctx, workflow_runs, &history, &state) catch |err| switch (err) {
+        error.HistoryConflict => {
+            std.log.warn("data/history.json changed while recording a run; stopping this tick, the next one retries", .{});
+            return;
+        },
+        else => {
+            std.log.err("publishing the benchmark results failed: {t}", .{err});
+            publish_error = err;
+        },
+    };
+
+    try postSummaries(ctx, zclient, history.bytes, workflow_runs, &state);
+    if (publish_error) |err| return err;
+}
+
+/// The Zulip half of a tick: new entries, failed runs, stale history.
+fn postSummaries(ctx: Ctx, zclient: zulip.Client, history_bytes: []const u8, workflow_runs: []const WorkflowRun, state: *State) !void {
+    const allocator = ctx.allocator;
+    const config = ctx.config;
+    const entries = try parseHistory(allocator, history_bytes);
     const latest = entries[entries.len - 1];
     std.log.info("latest entry: {s} commit={s} runner={s} benchmarks={d}", .{ latest.timestamp, latest.commit, latest.runner, latest.benchmarks.len });
 
-    // A corrupt state file is a hard error here, before anything is
-    // posted, so the cursor is never silently reset and overwritten.
-    const loaded_state = try loadState(allocator, io, config.state_path);
-    var current_state = State{
-        .last_timestamp = latest.timestamp,
-        .last_missing_report_for = if (loaded_state) |s| s.last_missing_report_for else null,
-        .last_failed_run_id = if (loaded_state) |s| s.last_failed_run_id else null,
-    };
-    var needs_bootstrap = true;
-    if (loaded_state) |loaded| {
-        if (loaded.last_timestamp.len != 0) {
-            needs_bootstrap = false;
-            current_state.last_timestamp = loaded.last_timestamp;
-        }
-    }
-
-    if (needs_bootstrap) {
+    if (state.last_timestamp.len == 0) {
         std.log.info("no state cursor; bootstrapping at latest entry {s} without posting the retained backlog", .{latest.timestamp});
+        state.last_timestamp = latest.timestamp;
         if (!config.check_only) {
-            try saveState(allocator, io, config.state_path, current_state);
+            try saveState(allocator, ctx.io, config.state_path, state.*);
         }
     }
 
-    const pending = pendingEntries(entries, current_state.last_timestamp);
+    const pending = pendingEntries(entries, state.last_timestamp);
     if (pending.len == 0) {
-        std.log.info("no new benchmark entry (last={s})", .{current_state.last_timestamp});
+        std.log.info("no new benchmark entry (last={s})", .{state.last_timestamp});
     } else if (config.check_only) {
         for (pending) |entry| {
             const topic = try formatTopic(allocator, entry);
             const text = try formatSummary(allocator, entry);
             std.debug.print("topic: {s}\n{s}\n\n", .{ topic, text });
         }
-        current_state.last_timestamp = latest.timestamp;
+        state.last_timestamp = latest.timestamp;
     } else {
         // Checkpoint after each post; a failure stops the loop and the next
         // run resumes after the last checkpoint. See header.
@@ -180,16 +271,15 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
             const text = try formatSummary(allocator, entry);
             try zclient.slackIncoming("benchmarks", topic, text);
             std.log.info("posted benchmark summary for {s} to topic {s}", .{ entry.timestamp, topic });
-            current_state.last_timestamp = entry.timestamp;
-            try saveState(allocator, io, config.state_path, current_state);
+            state.last_timestamp = entry.timestamp;
+            try saveState(allocator, ctx.io, config.state_path, state.*);
         }
     }
 
-    const workflow_runs = try fetchWorkflowRuns(allocator, &client, config.github_token);
-    try reportFailedRuns(allocator, io, zclient, config, workflow_runs, latest.timestamp, &current_state);
+    try reportFailedRuns(allocator, ctx.io, zclient, config, workflow_runs, latest.timestamp, state);
 
     // Report if publishing has been silent past the stale threshold.
-    try reportMissingBenchmark(allocator, io, zclient, config, latest, &current_state);
+    try reportMissingBenchmark(allocator, ctx.io, zclient, config, latest, state);
 }
 
 fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
@@ -211,6 +301,19 @@ fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
         } else {
             return error.UnknownArgument;
         }
+    }
+    config.env = env;
+    // --check-only uploads nothing, so it runs without the store keys.
+    if (!config.check_only) {
+        for ([_][]const u8{ "REPORT_STORE_URL", "REPORT_STORE_KEY_ID", "REPORT_STORE_KEY_SECRET" }) |name| {
+            const value = env.get(name) orelse "";
+            if (value.len == 0) {
+                std.log.err("{s} is not set", .{name});
+                return error.MissingEnvironmentVariable;
+            }
+        }
+        config.store_url = mem.trimEnd(u8, env.get("REPORT_STORE_URL") orelse "", "/");
+        if (!mem.startsWith(u8, config.store_url, "https://")) return error.ReportStoreUrlMustBeHttps;
     }
     return config;
 }
@@ -293,11 +396,6 @@ fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, 
         return error.GithubHttpStatus;
     }
     return out.written();
-}
-
-fn fetchHistory(allocator: Allocator, client: *std.http.Client, token: []const u8) ![]HistoryEntry {
-    const body = try githubGet(allocator, client, token, history_url, history_accept);
-    return parseHistory(allocator, body);
 }
 
 fn parseHistory(allocator: Allocator, body: []const u8) ![]HistoryEntry {
@@ -413,17 +511,17 @@ fn pendingFailedRuns(
         if (created_sec <= since_sec) continue;
         try selected.append(allocator, workflow_run);
     }
-    // Insertion sort ascending by run id so multiple failures replay in order.
-    var i: usize = 1;
-    while (i < selected.items.len) : (i += 1) {
-        var j = i;
-        while (j > 0 and selected.items[j - 1].id > selected.items[j].id) : (j -= 1) {
-            const tmp = selected.items[j - 1];
-            selected.items[j - 1] = selected.items[j];
-            selected.items[j] = tmp;
-        }
-    }
+    // Ascending by run id so multiple failures replay in order.
+    sortRunsById(selected.items);
     return selected.toOwnedSlice(allocator);
+}
+
+fn sortRunsById(runs: []WorkflowRun) void {
+    mem.sort(WorkflowRun, runs, {}, struct {
+        fn lessThan(_: void, a: WorkflowRun, b: WorkflowRun) bool {
+            return a.id < b.id;
+        }
+    }.lessThan);
 }
 
 fn shortSha(sha: []const u8) []const u8 {
@@ -568,6 +666,672 @@ fn daysFromCivil(year_in: i64, month: i64, day: i64) i64 {
     return era * 146_097 + day_of_era - 719_468;
 }
 
+// ---------------------------------------------------------------------------
+// Publish: record handed-over results, then upload the dashboard
+
+/// Records the results of each new run (one commit per run) and uploads the
+/// dashboard when it changed. `history` follows every commit.
+fn publish(ctx: Ctx, runs: []const WorkflowRun, history: *Blob, state: *State) !void {
+    var document = try parseHistoryDocument(ctx.allocator, history.bytes);
+    const candidates = try publishCandidates(ctx.allocator, runs);
+    for (candidates) |workflow_run| {
+        const run_id = try ctx.allocator.print("{d}", .{workflow_run.id});
+        if (!needsRecord(document.items, run_id) or isRefused(state.*, workflow_run.id)) continue;
+        const maybe_results = fetchResults(ctx, workflow_run) catch |err| {
+            if (!isRefusal(err)) return err;
+            std.log.warn("refusing the results of benchmark run {d}: {t}", .{ workflow_run.id, err });
+            try refuseRun(ctx, state, workflow_run.id);
+            continue;
+        };
+        // No hand-over job: a run from before the hand-over, already recorded.
+        const results = maybe_results orelse continue;
+        const entry = try buildEntry(ctx.allocator, results, workflow_run, run_id);
+        if (!try recordRun(&document, entry, run_id)) {
+            std.log.info("benchmark run {d} is already recorded", .{workflow_run.id});
+            continue;
+        }
+        const bytes = try pythonJsonAlloc(ctx.allocator, .{ .array = document });
+        if (ctx.config.check_only) {
+            std.debug.print("would record benchmark run {d} in {s}\n", .{ workflow_run.id, history_path });
+        } else {
+            history.sha = try commitHistory(ctx, bytes, history.sha, workflow_run.id);
+            std.log.info("recorded benchmark run {d}", .{workflow_run.id});
+        }
+        history.bytes = bytes;
+    }
+    try publishDashboard(ctx, history.*, state);
+}
+
+/// Completed scheduled or manual runs of thalamihq/orchengine `main`,
+/// oldest first. The conclusion does not matter: a failed Postgres job
+/// fails the run but still hands the other results over.
+fn publishCandidates(allocator: Allocator, runs: []const WorkflowRun) ![]WorkflowRun {
+    var selected: std.ArrayList(WorkflowRun) = .empty;
+    errdefer selected.deinit(allocator);
+    for (runs) |workflow_run| {
+        if (isPublishCandidate(workflow_run)) try selected.append(allocator, workflow_run);
+    }
+    sortRunsById(selected.items);
+    return selected.toOwnedSlice(allocator);
+}
+
+fn isPublishCandidate(workflow_run: WorkflowRun) bool {
+    if (!mem.eql(u8, workflow_run.status, "completed")) return false;
+    if (!mem.eql(u8, workflow_run.event, "schedule") and !mem.eql(u8, workflow_run.event, "workflow_dispatch")) return false;
+    const branch = workflow_run.head_branch orelse return false;
+    const repository = workflow_run.head_repository orelse return false;
+    return mem.eql(u8, branch, "main") and mem.eql(u8, repository.full_name, "thalamihq/orchengine");
+}
+
+fn isRefused(state: State, run_id: i64) bool {
+    for (state.refused_run_ids orelse &.{}) |id| {
+        if (id == run_id) return true;
+    }
+    return false;
+}
+
+/// Remembers a refused run so it is never downloaded again.
+fn refuseRun(ctx: Ctx, state: *State, run_id: i64) !void {
+    if (ctx.config.check_only) return;
+    state.refused_run_ids = try appendRefused(ctx.allocator, state.refused_run_ids orelse &.{}, run_id);
+    try saveState(ctx.allocator, ctx.io, ctx.config.state_path, state.*);
+}
+
+/// `ids` plus `run_id`, keeping the newest `refused_runs_kept`.
+fn appendRefused(allocator: Allocator, ids: []const i64, run_id: i64) ![]const i64 {
+    const kept = ids[ids.len -| (refused_runs_kept - 1)..];
+    return mem.concat(allocator, i64, &.{ kept, &.{run_id} });
+}
+
+/// Errors that mean the run's results are bad, not that fetching failed.
+fn isRefusal(err: anyerror) bool {
+    return switch (err) {
+        error.ResultsLogTooLarge,
+        error.ResultsMissing,
+        error.ResultsAmbiguous,
+        error.ResultsBadBase64,
+        error.ResultsTooLarge,
+        error.ResultsInvalidJson,
+        error.ResultsNotObject,
+        error.ResultsTooDeep,
+        error.ResultsUnsafeString,
+        error.ResultsBadBenchmarks,
+        error.ResultsTooManyBenchmarks,
+        error.ResultsBadTimestamp,
+        error.ResultsBadCommit,
+        error.ResultsCommitNotInRun,
+        error.ResultsBadField,
+        => true,
+        else => false,
+    };
+}
+
+/// The validated results the run handed over; null when it has no
+/// successful hand-over job.
+fn fetchResults(ctx: Ctx, workflow_run: WorkflowRun) !?std.json.Value {
+    const allocator = ctx.allocator;
+    const token = ctx.config.github_token;
+    const jobs_url = try allocator.print(orchengine_api_url ++ "/actions/runs/{d}/jobs?filter=latest&per_page=100", .{workflow_run.id});
+    const jobs = try githubGet(allocator, ctx.client, token, jobs_url, github_json_accept);
+    const job_id = try findHandoverJob(allocator, jobs) orelse {
+        std.log.debug("benchmark run {d} has no successful hand-over job", .{workflow_run.id});
+        return null;
+    };
+    const log_url = try allocator.print(orchengine_api_url ++ "/actions/jobs/{d}/logs", .{job_id});
+    const log = githubDownload(allocator, ctx.client, token, log_url, log_bytes_max) catch |err| switch (err) {
+        error.ResponseTooLarge => return error.ResultsLogTooLarge,
+        else => return err,
+    };
+    const bytes = try extractResults(allocator, log);
+    const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.ResultsInvalidJson,
+    };
+    try validateResults(allocator, value, workflow_run.head_sha);
+    return value;
+}
+
+fn findHandoverJob(allocator: Allocator, body: []const u8) !?i64 {
+    const Jobs = struct {
+        jobs: []const struct { id: i64, name: []const u8 = "", conclusion: ?[]const u8 = null } = &.{},
+    };
+    const parsed = std.json.parseFromSliceLeaky(Jobs, allocator, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.GithubInvalidJson,
+    };
+    for (parsed.jobs) |job| {
+        const conclusion = job.conclusion orelse continue;
+        if (mem.eql(u8, job.name, handover_job_name) and mem.eql(u8, conclusion, "success")) return job.id;
+    }
+    return null;
+}
+
+/// The bytes the hand-over job printed: its log must have exactly one line
+/// `<timestamp> benchmark-results-base64: <base64>`. A line where the marker
+/// is not right after the timestamp (the echoed command, say) does not count.
+fn extractResults(allocator: Allocator, log: []const u8) ![]u8 {
+    const bom = "\xef\xbb\xbf";
+    const text = if (mem.startsWith(u8, log, bom)) log[bom.len..] else log;
+    var found: ?[]const u8 = null;
+    var lines = mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = mem.trimEnd(u8, raw_line, "\r");
+        const space = mem.findScalar(u8, line, ' ') orelse continue;
+        if (!isIsoUtcTimestamp(line[0..space])) continue;
+        const message = line[space + 1 ..];
+        if (!mem.startsWith(u8, message, results_marker)) continue;
+        if (found != null) return error.ResultsAmbiguous;
+        found = message[results_marker.len..];
+    }
+    const encoded = found orelse return error.ResultsMissing;
+    const decoder = std.base64.standard.Decoder;
+    const size = decoder.calcSizeForSlice(encoded) catch return error.ResultsBadBase64;
+    if (size > results_bytes_max) return error.ResultsTooLarge;
+    const decoded = try allocator.alloc(u8, size);
+    errdefer allocator.free(decoded);
+    decoder.decode(decoded, encoded) catch return error.ResultsBadBase64;
+    return decoded;
+}
+
+/// `YYYY-MM-DDTHH:MM:SS`, optionally `.` and 1-9 digits, then `Z`.
+fn isIsoUtcTimestamp(text: []const u8) bool {
+    if (parseTimestampSec(text) == null) return false;
+    var rest = text[19..];
+    if (rest.len > 0 and rest[0] == '.') {
+        var end: usize = 1;
+        while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
+        if (end == 1 or end > 10) return false;
+        rest = rest[end..];
+    }
+    return mem.eql(u8, rest, "Z");
+}
+
+/// The injection guard: the dashboard renders these values with innerHTML,
+/// so anything outside these rules is refused, not cleaned.
+///   * a JSON object, nested at most `results_depth_max` deep;
+///   * every string, keys included, at most `results_string_len_max`
+///     printable ASCII characters with none of < > " ' ` & \;
+///   * `benchmarks`: at most `benchmarks_max` objects, each with string
+///     `name` and `unit` and a finite number `value`;
+///   * `timestamp`: ISO-8601 UTC (`isIsoUtcTimestamp`);
+///   * `commit`: 7-40 lowercase hex characters starting the run's head sha;
+///   * `runner` and `zig_version`, which the summaries read: strings.
+fn validateResults(allocator: Allocator, root: std.json.Value, head_sha: []const u8) !void {
+    if (root != .object) return error.ResultsNotObject;
+    try validateTree(allocator, root);
+    const object = root.object;
+
+    const benchmarks = object.get("benchmarks") orelse return error.ResultsBadBenchmarks;
+    if (benchmarks != .array) return error.ResultsBadBenchmarks;
+    if (benchmarks.array.items.len > benchmarks_max) return error.ResultsTooManyBenchmarks;
+    for (benchmarks.array.items) |bench| {
+        if (bench != .object) return error.ResultsBadBenchmarks;
+        if (stringField(bench.object, "name") == null or stringField(bench.object, "unit") == null) return error.ResultsBadBenchmarks;
+        if (!isFiniteNumber(bench.object.get("value") orelse return error.ResultsBadBenchmarks)) return error.ResultsBadBenchmarks;
+    }
+
+    const timestamp = stringField(object, "timestamp") orelse return error.ResultsBadTimestamp;
+    if (!isIsoUtcTimestamp(timestamp)) return error.ResultsBadTimestamp;
+
+    const commit = stringField(object, "commit") orelse return error.ResultsBadCommit;
+    if (commit.len < 7 or commit.len > 40) return error.ResultsBadCommit;
+    for (commit) |char| {
+        if (!std.ascii.isDigit(char) and (char < 'a' or char > 'f')) return error.ResultsBadCommit;
+    }
+    if (!mem.startsWith(u8, head_sha, commit)) return error.ResultsCommitNotInRun;
+
+    for ([_][]const u8{ "runner", "zig_version" }) |name| {
+        const value = object.get(name) orelse continue;
+        if (value != .string) return error.ResultsBadField;
+    }
+}
+
+/// Depth and string rules over the whole document, iteratively.
+fn validateTree(allocator: Allocator, root: std.json.Value) !void {
+    const Item = struct { value: std.json.Value, depth: usize };
+    var pending: std.ArrayList(Item) = .empty;
+    defer pending.deinit(allocator);
+    try pending.append(allocator, .{ .value = root, .depth = 1 });
+    while (pending.pop()) |item| {
+        switch (item.value) {
+            .string => |text| if (!isSafeResultsString(text)) return error.ResultsUnsafeString,
+            .array => |array| {
+                if (item.depth > results_depth_max) return error.ResultsTooDeep;
+                for (array.items) |child| try pending.append(allocator, .{ .value = child, .depth = item.depth + 1 });
+            },
+            .object => |object| {
+                if (item.depth > results_depth_max) return error.ResultsTooDeep;
+                for (object.keys(), object.values()) |key, child| {
+                    if (!isSafeResultsString(key)) return error.ResultsUnsafeString;
+                    try pending.append(allocator, .{ .value = child, .depth = item.depth + 1 });
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn isSafeResultsString(text: []const u8) bool {
+    if (text.len > results_string_len_max) return false;
+    for (text) |char| {
+        if (char < 0x20 or char > 0x7e) return false;
+        switch (char) {
+            '<', '>', '"', '\'', '`', '&', '\\' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    return switch (object.get(name) orelse return null) {
+        .string => |text| text,
+        else => null,
+    };
+}
+
+fn isFiniteNumber(value: std.json.Value) bool {
+    return switch (value) {
+        .integer => true,
+        .float => |number| std.math.isFinite(number),
+        .number_string => |text| std.math.isFinite(std.fmt.parseFloat(f64, text) catch return false),
+        else => false,
+    };
+}
+
+/// The history file as JSON values, numbers kept as their text so writing
+/// it back changes no byte. Must be an array of objects.
+fn parseHistoryDocument(allocator: Allocator, bytes: []const u8) !std.json.Array {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidHistory,
+    };
+    if (value != .array) return error.InvalidHistory;
+    for (value.array.items) |item| {
+        if (item != .object) return error.InvalidHistory;
+    }
+    return value.array;
+}
+
+/// Index of the entry whose `run_id` (string or number) is `run_id`.
+fn findRun(history: []const std.json.Value, run_id: []const u8) ?usize {
+    for (history, 0..) |item, index| {
+        if (item != .object) continue;
+        const text = switch (item.object.get("run_id") orelse continue) {
+            .string, .number_string => |text| text,
+            else => continue,
+        };
+        if (mem.eql(u8, text, run_id)) return index;
+    }
+    return null;
+}
+
+/// Whether `recordRun` could still change the history for this run.
+fn needsRecord(history: []const std.json.Value, run_id: []const u8) bool {
+    const index = findRun(history, run_id) orelse return true;
+    return history[index].object.get("postgres") == null;
+}
+
+/// The results plus `run_id` and `workflow_run_url`, both from the API.
+fn buildEntry(allocator: Allocator, results: std.json.Value, workflow_run: WorkflowRun, run_id: []const u8) !std.json.Value {
+    if (results != .object) return error.ResultsNotObject;
+    var object = results.object;
+    try object.put(allocator, "run_id", .{ .string = run_id });
+    const url = if (workflow_run.html_url.len > 0)
+        workflow_run.html_url
+    else
+        try allocator.print("https://github.com/thalamihq/orchengine/actions/runs/{d}", .{workflow_run.id});
+    try object.put(allocator, "workflow_run_url", .{ .string = url });
+    return .{ .object = object };
+}
+
+/// Appends a run that is not in the history. Replaces, in place, a run that
+/// is there without `postgres` when the new entry has it (a re-run that
+/// added the Postgres results). Leaves any other recorded run alone.
+/// Returns whether the history changed.
+fn recordRun(history: *std.json.Array, entry: std.json.Value, run_id: []const u8) !bool {
+    if (entry != .object) return error.ResultsNotObject;
+    const index = findRun(history.items, run_id) orelse {
+        try history.append(entry);
+        return true;
+    };
+    if (history.items[index].object.get("postgres") == null and entry.object.get("postgres") != null) {
+        history.items[index] = entry;
+        return true;
+    }
+    return false;
+}
+
+/// `value` as Python's `json.dumps(value, indent=2)` writes it, plus "\n".
+/// Numbers are written as their original text.
+fn pythonJsonAlloc(allocator: Allocator, value: std.json.Value) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try writePythonJson(allocator, &out.writer, value);
+    try out.writer.writeByte('\n');
+    return out.toOwnedSlice();
+}
+
+fn writePythonJson(allocator: Allocator, writer: *std.Io.Writer, root: std.json.Value) !void {
+    const Frame = struct { value: std.json.Value, next: usize };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(allocator);
+    if (try writeValueStart(writer, root)) try stack.append(allocator, .{ .value = root, .next = 0 });
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        const count = switch (top.value) {
+            .array => |array| array.items.len,
+            .object => |object| object.count(),
+            else => return error.NotAContainer,
+        };
+        if (top.next == count) {
+            const closing: u8 = if (top.value == .array) ']' else '}';
+            _ = stack.pop();
+            try writeIndent(writer, stack.items.len);
+            try writer.writeByte(closing);
+            continue;
+        }
+        if (top.next > 0) try writer.writeByte(',');
+        try writeIndent(writer, stack.items.len);
+        const child = switch (top.value) {
+            .array => |array| array.items[top.next],
+            .object => |object| blk: {
+                try writePythonString(writer, object.keys()[top.next]);
+                try writer.writeAll(": ");
+                break :blk object.values()[top.next];
+            },
+            else => return error.NotAContainer,
+        };
+        top.next += 1;
+        if (try writeValueStart(writer, child)) try stack.append(allocator, .{ .value = child, .next = 0 });
+    }
+}
+
+fn writeIndent(writer: *std.Io.Writer, depth: usize) !void {
+    try writer.writeByte('\n');
+    try writer.splatByteAll(' ', depth * 2);
+}
+
+/// Writes a scalar or an empty container whole, or opens a non-empty
+/// container and returns true.
+fn writeValueStart(writer: *std.Io.Writer, value: std.json.Value) !bool {
+    switch (value) {
+        .null => try writer.writeAll("null"),
+        .bool => |flag| try writer.writeAll(if (flag) "true" else "false"),
+        .integer => |number| try writer.print("{d}", .{number}),
+        // Parsed with `parse_numbers = false`, so this never happens; a
+        // float would not keep the original text.
+        .float => return error.UnsupportedFloat,
+        .number_string => |text| try writer.writeAll(text),
+        .string => |text| try writePythonString(writer, text),
+        .array => |array| {
+            if (array.items.len == 0) {
+                try writer.writeAll("[]");
+                return false;
+            }
+            try writer.writeByte('[');
+            return true;
+        },
+        .object => |object| {
+            if (object.count() == 0) {
+                try writer.writeAll("{}");
+                return false;
+            }
+            try writer.writeByte('{');
+            return true;
+        },
+    }
+    return false;
+}
+
+/// Python's `ensure_ascii` string form: printable ASCII as is, `"` `\` and
+/// the usual controls as short escapes, anything else as `\uXXXX`
+/// (lowercase hex, a surrogate pair above U+FFFF).
+fn writePythonString(writer: *std.Io.Writer, text: []const u8) !void {
+    const view = std.unicode.Utf8View.init(text) catch return error.InvalidUtf8;
+    var codepoints = view.iterator();
+    try writer.writeByte('"');
+    var start: usize = 0;
+    while (codepoints.nextCodepoint()) |codepoint| : (start = codepoints.i) {
+        const bytes = text[start..codepoints.i];
+        switch (codepoint) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0x08 => try writer.writeAll("\\b"),
+            0x0c => try writer.writeAll("\\f"),
+            0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try writer.writeAll(bytes),
+            0x10000...0x10ffff => {
+                const offset = codepoint - 0x10000;
+                try writer.print("\\u{x:0>4}\\u{x:0>4}", .{ 0xd800 + (offset >> 10), 0xdc00 + (offset & 0x3ff) });
+            },
+            else => try writer.print("\\u{x:0>4}", .{codepoint}),
+        }
+    }
+    try writer.writeByte('"');
+}
+
+/// Whether the dashboard in the store is older than this history and
+/// `index.html`. True before the first upload.
+fn dashboardNeedsUpload(state: State, history_sha: []const u8, index_sha: []const u8) bool {
+    const published_history = state.dashboard_history_sha orelse return true;
+    const published_index = state.dashboard_index_sha orelse return true;
+    return !mem.eql(u8, published_history, history_sha) or !mem.eql(u8, published_index, index_sha);
+}
+
+fn publishDashboard(ctx: Ctx, history: Blob, state: *State) !void {
+    const index_sha = try fetchBlobSha(ctx, index_path);
+    if (!dashboardNeedsUpload(state.*, history.sha, index_sha)) return;
+    if (ctx.config.check_only) {
+        std.debug.print("would upload the dashboard (history {s}, index.html {s}) to {s}\n", .{ history.sha, index_sha, dashboard_url });
+        return;
+    }
+    // The sha was read first: if index.html changes in between, the next
+    // tick sees a new sha and uploads again.
+    const index_html = try githubGet(ctx.allocator, ctx.client, ctx.config.github_token, contentsUrl(index_path), history_accept);
+    try uploadObject(ctx, index_path, index_html, "text/html; charset=utf-8");
+    try uploadObject(ctx, history_path, history.bytes, "application/json");
+    state.dashboard_history_sha = history.sha;
+    state.dashboard_index_sha = index_sha;
+    try saveState(ctx.allocator, ctx.io, ctx.config.state_path, state.*);
+    std.log.info("published the dashboard to {s}", .{dashboard_url});
+}
+
+// ---------------------------------------------------------------------------
+// GitHub contents and the report store
+
+fn contentsUrl(comptime path: []const u8) []const u8 {
+    return benchmarks_contents_url ++ path ++ "?ref=main";
+}
+
+/// The file's blob sha, then its bytes: read in this order, a commit in
+/// between leaves an older sha, so the next tick sees a change, never a
+/// newer sha with older bytes.
+fn fetchBlob(ctx: Ctx, comptime path: []const u8) !Blob {
+    const sha = try fetchBlobSha(ctx, path);
+    const bytes = try githubGet(ctx.allocator, ctx.client, ctx.config.github_token, contentsUrl(path), history_accept);
+    return .{ .sha = sha, .bytes = bytes };
+}
+
+fn fetchBlobSha(ctx: Ctx, comptime path: []const u8) ![]const u8 {
+    const body = try githubGet(ctx.allocator, ctx.client, ctx.config.github_token, contentsUrl(path), object_accept);
+    const Meta = struct { sha: []const u8 };
+    const meta = std.json.parseFromSliceLeaky(Meta, ctx.allocator, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.GithubInvalidJson,
+    };
+    return meta.sha;
+}
+
+/// Commits `bytes` as the history on top of blob `sha`; returns the new
+/// blob sha. `error.HistoryConflict` when the file moved on meanwhile.
+fn commitHistory(ctx: Ctx, bytes: []const u8, sha: []const u8, run_id: i64) ![]const u8 {
+    const allocator = ctx.allocator;
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try allocator.alloc(u8, encoder.calcSize(bytes.len));
+    _ = encoder.encode(encoded, bytes);
+    const payload = try std.json.Stringify.valueAlloc(allocator, .{
+        .message = try allocator.print("Record benchmark run {d}", .{run_id}),
+        .content = encoded,
+        .sha = sha,
+        .branch = "main",
+    }, .{});
+    const authorization = try mem.concat(allocator, u8, &.{ "Bearer ", ctx.config.github_token });
+    const headers = [_]std.http.Header{
+        .{ .name = "Authorization", .value = authorization },
+        .{ .name = "Accept", .value = github_json_accept },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
+        .{ .name = "User-Agent", .value = "benchmark-worker" },
+    };
+    const reply = try httpRequest(allocator, ctx.client, .PUT, benchmarks_contents_url ++ history_path, &headers, payload, 4 * 1024 * 1024);
+    if (reply.status == 409 or reply.status == 422) return error.HistoryConflict;
+    if (reply.status < 200 or reply.status >= 300) {
+        std.log.warn("GitHub PUT failed with HTTP status {d}", .{reply.status});
+        return error.GithubHttpStatus;
+    }
+    const Response = struct { content: struct { sha: []const u8 } };
+    const parsed = std.json.parseFromSliceLeaky(Response, allocator, reply.body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.GithubInvalidJson,
+    };
+    return parsed.content.sha;
+}
+
+/// Uploads `bytes` to `<store>/benchmarks/<name>` with curl, which signs the
+/// request and reads the keys from the environment by name, so they are never
+/// in an argument list. `--disable` first, so that no `.curlrc` applies.
+fn uploadObject(ctx: Ctx, comptime name: []const u8, bytes: []const u8, content_type: []const u8) !void {
+    const allocator = ctx.allocator;
+    const env = ctx.config.env orelse return error.MissingEnvironmentVariable;
+    const file = try mem.concat(allocator, u8, &.{ ctx.config.state_path, ".upload" });
+    try std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = file, .data = bytes });
+    defer std.Io.Dir.cwd().deleteFile(ctx.io, file) catch |err|
+        std.log.warn("deleting {s} failed: {t}", .{ file, err });
+    const url = try mem.concat(allocator, u8, &.{ ctx.config.store_url, "/", dashboard_key_prefix, name });
+    const argv = [_][]const u8{
+        "curl",                     "--disable",     "--silent",                                                          "--show-error",
+        "--fail-with-body",         "--proto",       "=https",                                                            "--max-time",
+        "120",                      "--variable",    "%REPORT_STORE_KEY_ID",                                              "--variable",
+        "%REPORT_STORE_KEY_SECRET", "--expand-user", "{{REPORT_STORE_KEY_ID}}:{{REPORT_STORE_KEY_SECRET}}",               "--aws-sigv4",
+        "aws:amz:auto:s3",          "--header",      try mem.concat(allocator, u8, &.{ "Content-Type: ", content_type }), "--header",
+        "Cache-Control: no-cache",  "--upload-file", file,                                                                "--url",
+        url,
+    };
+    const result = try std.process.run(allocator, ctx.io, .{
+        .argv = &argv,
+        .environ_map = env,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    if (result.term.success()) return;
+    std.log.err("uploading {s} failed: {s} {s}", .{
+        url,
+        mem.trimEnd(u8, result.stderr, "\n"),
+        result.stdout[0..@min(result.stdout.len, 500)],
+    });
+    return error.UploadFailed;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+
+const Reply = struct {
+    status: u16,
+    /// The target of a 3xx reply, which is never followed here.
+    location: ?[]const u8 = null,
+    body: []const u8 = "",
+};
+
+/// One request; a redirect comes back as a reply with its `location`. A body
+/// longer than `body_max` is `error.ResponseTooLarge`. Reads the body itself:
+/// `http.Client.fetch` unwraps `bodyErr().?`, which can be null.
+fn httpRequest(
+    allocator: Allocator,
+    client: *std.http.Client,
+    method: std.http.Method,
+    url: []const u8,
+    headers: []const std.http.Header,
+    payload: ?[]const u8,
+    body_max: usize,
+) !Reply {
+    var req = try client.request(method, try std.Uri.parse(url), .{
+        .redirect_behavior = .unhandled,
+        .extra_headers = headers,
+    });
+    defer req.deinit();
+    if (payload) |bytes| {
+        req.transfer_encoding = .{ .content_length = bytes.len };
+        var body = try req.sendBodyUnflushed(&.{});
+        try body.writer.writeAll(bytes);
+        try body.end();
+        const connection = req.connection orelse return error.HttpNoConnection;
+        try connection.flush();
+    } else {
+        try req.sendBodiless();
+    }
+    var response = try req.receiveHead(&.{});
+    const status = @backingInt(response.head.status);
+    if (status >= 300 and status < 400) {
+        // Copy before the body is read: that invalidates `head`.
+        const location = try allocator.dupe(u8, response.head.location orelse return error.RedirectWithoutLocation);
+        // A redirect body is tiny; a broken one only costs the connection.
+        _ = response.reader(&.{}).discardRemaining() catch |err|
+            std.log.debug("discarding a redirect body failed: {t}", .{err});
+        return .{ .status = status, .location = location };
+    }
+    const decompress_buffer = try allocator.alloc(u8, switch (response.head.content_encoding) {
+        .zstd => std.compress.zstd.default_window_len,
+        .deflate, .gzip => std.compress.flate.max_window_len,
+        .compress => return error.UnsupportedCompressionMethod,
+        .identity => 0,
+    });
+    defer allocator.free(decompress_buffer);
+    // SAFETY: readerDecompressing fully initializes this storage before any read.
+    var decompress: std.http.Decompress = undefined;
+    var transfer_buffer: [64]u8 = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    const body = reader.allocRemaining(allocator, .limited(body_max)) catch |err| switch (err) {
+        error.StreamTooLong => return error.ResponseTooLarge,
+        error.ReadFailed => return response.bodyErr() orelse error.HttpBodyReadFailed,
+        error.OutOfMemory => return err,
+    };
+    return .{ .status = status, .body = body };
+}
+
+/// GETs a GitHub API URL that answers with a redirect to a storage host
+/// (job logs), then fetches that location without the Authorization header:
+/// the token is never sent anywhere but the API. The location must keep the
+/// API URL's scheme. Each body is capped at `body_max`.
+fn githubDownload(allocator: Allocator, client: *std.http.Client, token: []const u8, url: []const u8, body_max: usize) ![]const u8 {
+    if (token.len == 0) return error.MissingGithubToken;
+    const authorization = try mem.concat(allocator, u8, &.{ "Bearer ", token });
+    const api_headers = [_]std.http.Header{
+        .{ .name = "Authorization", .value = authorization },
+        .{ .name = "Accept", .value = github_json_accept },
+        .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
+        .{ .name = "User-Agent", .value = "benchmark-worker" },
+    };
+    const first = try httpRequest(allocator, client, .GET, url, &api_headers, null, body_max);
+    const location = first.location orelse {
+        if (first.status >= 200 and first.status < 300) return first.body;
+        std.log.warn("GitHub GET failed with HTTP status {d}", .{first.status});
+        return error.GithubHttpStatus;
+    };
+    const from = try std.Uri.parse(url);
+    const to = std.Uri.parse(location) catch return error.UnsafeRedirect;
+    if (to.host == null or !std.ascii.eqlIgnoreCase(from.scheme, to.scheme)) return error.UnsafeRedirect;
+    const storage_headers = [_]std.http.Header{.{ .name = "User-Agent", .value = "benchmark-worker" }};
+    const second = try httpRequest(allocator, client, .GET, location, &storage_headers, null, body_max);
+    if (second.status < 200 or second.status >= 300) {
+        std.log.warn("download from the redirect target failed with HTTP status {d}", .{second.status});
+        return error.DownloadHttpStatus;
+    }
+    return second.body;
+}
+
 test "history entry parses" {
     const entries = std.json.parseFromSlice([]HistoryEntry, std.testing.allocator, "[{\"timestamp\":\"2026-12-08T16:41:27.664Z\",\"commit\":\"078255d5\",\"runner\":\"linux-x64\",\"zig_version\":\"0.17.1\",\"benchmarks\":[{\"name\":\"frontend_build_ms\",\"unit\":\"ms\",\"value\":3436}]}]", .{}) catch unreachable;
     defer entries.deinit();
@@ -628,7 +1392,7 @@ test "formatSummary is a single line linking the dashboard and the run or listin
     };
     const text = try formatSummary(std.testing.allocator, with_run);
     defer std.testing.allocator.free(text);
-    const expected = "**Nightly benchmark** · 2026-12-08 · `078255d5` · [dashboard](https://orchengine-benchmarks.pages.dev/2026-12-08)";
+    const expected = "**Nightly benchmark** · 2026-12-08 · `078255d5` · [dashboard](https://reports.thalamihq.com/benchmarks/2026-12-08)";
     try std.testing.expectEqualStrings(expected ++ " · [run](https://github.com/thalamihq/orchengine/actions/runs/123)", text);
 
     var historical = with_run;
@@ -739,7 +1503,7 @@ test "missing-benchmark report names the last good entry and links the failure" 
 
     const text = try formatMissingSummary(std.testing.allocator, entry, 1796778608 + 2 * 86_400 + 3_600);
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("**Nightly benchmark missing** · no new run published since 2026-12-09 · latest entry `96b1035e` (2 days ago) · [dashboard](https://orchengine-benchmarks.pages.dev/2026-12-09) · [workflow runs](https://github.com/thalamihq/orchengine/actions/workflows/benchmark.yml)", text);
+    try std.testing.expectEqualStrings("**Nightly benchmark missing** · no new run published since 2026-12-09 · latest entry `96b1035e` (2 days ago) · [dashboard](https://reports.thalamihq.com/benchmarks/2026-12-09) · [workflow runs](https://github.com/thalamihq/orchengine/actions/workflows/benchmark.yml)", text);
 }
 
 test "parseState accepts the existing cursor shape and rejects corrupt state" {
@@ -781,10 +1545,10 @@ test "state is missing-null, atomically saved, and corrupt state fails closed" {
     const loaded = (try loadState(alloc, io, path)).?;
     try std.testing.expectEqualStrings("2026-12-08T05:00:00.000Z", loaded.last_timestamp);
 
-    // The on-disk shape is the cursor plus the missing-report and
-    // failed-run markers (null until checkpointed).
+    // The on-disk shape is the cursor plus the missing-report, failed-run,
+    // refused-run and dashboard markers (null until checkpointed).
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024));
-    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null}", raw);
+    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null,\"refused_run_ids\":null,\"dashboard_history_sha\":null,\"dashboard_index_sha\":null}", raw);
 
     // The temp file was renamed into place, not left behind.
     const tmp_path = try alloc.print("{s}.tmp", .{path});
@@ -835,6 +1599,8 @@ test "state lock refuses a second concurrent holder" {
 const MockGithubServer = struct {
     server: std.Io.net.Server,
     response: []const u8,
+    /// Answer to a second connection; `response` again when null.
+    second_response: ?[]const u8 = null,
     request_buf: [8192]u8 = undefined,
     request_len: usize = 0,
     second_buf: [8192]u8 = undefined,
@@ -880,7 +1646,7 @@ fn mockGithubServe(mock: *MockGithubServer) void {
     }
     mock.second_len = total2;
     var writer2 = stream2.writer(io, &.{});
-    writer2.interface.writeAll(mock.response) catch return;
+    writer2.interface.writeAll(mock.second_response orelse mock.response) catch return;
     writer2.interface.flush() catch return;
 }
 
@@ -1248,5 +2014,470 @@ test "reportFailedRuns posts and checkpoints, respects check-only, and leaves st
         joined = true;
         const saved = (try loadState(alloc, io, fail_path)).?;
         try std.testing.expect(saved.last_failed_run_id == null);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Publish tests
+
+const testing = std.testing;
+
+/// A run that passes every candidate filter.
+const candidate_run = WorkflowRun{
+    .id = 100,
+    .status = "completed",
+    .conclusion = "success",
+    .head_sha = "c5c65f46aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    .html_url = "https://github.com/thalamihq/orchengine/actions/runs/100",
+    .event = "schedule",
+    .head_branch = "main",
+    .head_repository = .{ .full_name = "thalamihq/orchengine" },
+};
+
+test "publishCandidates keeps completed scheduled or manual main runs of the repository, oldest first" {
+    var manual = candidate_run;
+    manual.id = 90;
+    manual.event = "workflow_dispatch";
+    // A failed Postgres job fails the run; its other results still count.
+    manual.conclusion = "failure";
+    var in_progress = candidate_run;
+    in_progress.id = 101;
+    in_progress.status = "in_progress";
+    var pushed = candidate_run;
+    pushed.id = 102;
+    pushed.event = "push";
+    var other_branch = candidate_run;
+    other_branch.id = 103;
+    other_branch.head_branch = "feature";
+    var fork = candidate_run;
+    fork.id = 104;
+    fork.head_repository = .{ .full_name = "someone/orchengine" };
+    var no_repository = candidate_run;
+    no_repository.id = 105;
+    no_repository.head_repository = null;
+    const runs = [_]WorkflowRun{ candidate_run, in_progress, pushed, other_branch, fork, no_repository, manual };
+
+    const selected = try publishCandidates(testing.allocator, &runs);
+    defer testing.allocator.free(selected);
+    try testing.expectEqual(@as(usize, 2), selected.len);
+    try testing.expectEqual(@as(i64, 90), selected[0].id);
+    try testing.expectEqual(@as(i64, 100), selected[1].id);
+}
+
+test "parseWorkflowRuns reads the fields the candidate filter needs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const runs = try parseWorkflowRuns(arena.allocator(),
+        \\{"workflow_runs":[{"id":7,"status":"completed","conclusion":"failure","event":"schedule","head_branch":"main","head_repository":{"full_name":"thalamihq/orchengine","id":1},"head_sha":"abc"}]}
+    );
+    try testing.expect(isPublishCandidate(runs[0]));
+}
+
+fn parseResultsForTest(allocator: Allocator, text: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, allocator, text, .{ .parse_numbers = false });
+}
+
+const valid_results =
+    \\{"timestamp":"2026-12-18T05:00:00.000Z","commit":"c5c65f46","runner":"linux-x64","zig_version":"0.17.1",
+    \\ "benchmarks":[{"name":"host_release_build_ms","unit":"ms","value":1190},{"name":"rss","unit":"MB","value":223.865}],
+    \\ "postgres":{"cpu":"Intel Core i7","rates":[{"rate":20,"pass":false,"p50_ms":14074.501}]}}
+;
+
+fn expectResults(expected: anyerror!void, text: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const value = try parseResultsForTest(arena.allocator(), text);
+    try testing.expectEqual(expected, validateResults(arena.allocator(), value, candidate_run.head_sha));
+}
+
+test "validateResults accepts well-formed results" {
+    try expectResults({}, valid_results);
+}
+
+test "validateResults: the document is an object" {
+    try expectResults(error.ResultsNotObject, "[]");
+    try expectResults(error.ResultsNotObject, "\"x\"");
+}
+
+test "validateResults: benchmarks is an array of name, unit and finite value" {
+    try expectResults(error.ResultsBadBenchmarks, "{\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\"}");
+    try expectResults(error.ResultsBadBenchmarks, "{\"benchmarks\":{},\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\"}");
+    try expectResults(error.ResultsBadBenchmarks, "{\"benchmarks\":[1],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\"}");
+    try expectResults(error.ResultsBadBenchmarks, "{\"benchmarks\":[{\"unit\":\"ms\",\"value\":1}],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\"}");
+    try expectResults(error.ResultsBadBenchmarks, "{\"benchmarks\":[{\"name\":\"a\",\"unit\":5,\"value\":1}],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\"}");
+    try expectResults(error.ResultsBadBenchmarks, "{\"benchmarks\":[{\"name\":\"a\",\"unit\":\"ms\",\"value\":\"fast\"}],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\"}");
+    try expectResults(error.ResultsBadBenchmarks, "{\"benchmarks\":[{\"name\":\"a\",\"unit\":\"ms\"}],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\"}");
+    // Not finite: JSON has no NaN, but 1e999 overflows a double.
+    try expectResults(error.ResultsBadBenchmarks, "{\"benchmarks\":[{\"name\":\"a\",\"unit\":\"ms\",\"value\":1e999}],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\"}");
+}
+
+test "validateResults: at most 1000 benchmarks" {
+    var text: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try text.writer.writeAll("{\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\",\"benchmarks\":[");
+    for (0..benchmarks_max) |index| {
+        if (index > 0) try text.writer.writeByte(',');
+        try text.writer.writeAll("{\"name\":\"a\",\"unit\":\"ms\",\"value\":1}");
+    }
+    const at_limit = try mem.concat(testing.allocator, u8, &.{ text.written(), "]}" });
+    defer testing.allocator.free(at_limit);
+    try expectResults({}, at_limit);
+    try text.writer.writeAll(",{\"name\":\"a\",\"unit\":\"ms\",\"value\":1}]}");
+    try expectResults(error.ResultsTooManyBenchmarks, text.written());
+}
+
+test "validateResults: timestamp is ISO-8601 UTC" {
+    const cases = [_][]const u8{ "2026-12-18", "2026-12-18T05:00:00", "2026-12-18T05:00:00+00:00", "2026-12-18 05:00:00Z", "2026-12-18T05:00:00.Z", "2026-12-18T05:00:00.0000000000Z", "2026-13-18T05:00:00Z" };
+    for (cases) |timestamp| {
+        const text = try testing.allocator.print("{{\"benchmarks\":[],\"commit\":\"c5c65f46\",\"timestamp\":\"{s}\"}}", .{timestamp});
+        defer testing.allocator.free(text);
+        try expectResults(error.ResultsBadTimestamp, text);
+    }
+    try expectResults(error.ResultsBadTimestamp, "{\"benchmarks\":[],\"commit\":\"c5c65f46\",\"timestamp\":5}");
+    try expectResults({}, "{\"benchmarks\":[],\"commit\":\"c5c65f46\",\"timestamp\":\"2026-12-18T05:00:00Z\"}");
+    try expectResults({}, "{\"benchmarks\":[],\"commit\":\"c5c65f46\",\"timestamp\":\"2026-12-18T05:00:00.123456789Z\"}");
+}
+
+test "validateResults: commit is 7-40 lowercase hex starting the run's head sha" {
+    try expectResults(error.ResultsBadCommit, "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\"}");
+    try expectResults(error.ResultsBadCommit, "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f\"}");
+    try expectResults(error.ResultsBadCommit, "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"C5C65F46\"}");
+    try expectResults(error.ResultsBadCommit, "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f4g\"}");
+    try expectResults(error.ResultsBadCommit, "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}");
+    try expectResults(error.ResultsCommitNotInRun, "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"0123456\"}");
+    try expectResults({}, "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}");
+}
+
+test "validateResults: every string, keys included, is short printable ASCII without HTML or quote characters" {
+    const base = "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\",";
+    const bad = [_][]const u8{
+        "\"runner\":\"<img src=x>\"}",
+        "\"runner\":\"a>b\"}",
+        "\"runner\":\"a\\\"b\"}",
+        "\"runner\":\"it's\"}",
+        "\"runner\":\"a`b\"}",
+        "\"runner\":\"a&amp;\"}",
+        "\"runner\":\"a\\\\b\"}",
+        "\"runner\":\"caf\\u00e9\"}",
+        "\"runner\":\"tab\\there\"}",
+        "\"runner\":\"del\\u007f\"}",
+        "\"x<y\":1}",
+        "\"postgres\":{\"rates\":[{\"note\":\"<script>\"}]}}",
+    };
+    for (bad) |tail| {
+        const text = try mem.concat(testing.allocator, u8, &.{ base, tail });
+        defer testing.allocator.free(text);
+        try expectResults(error.ResultsUnsafeString, text);
+    }
+    const at_limit: [results_string_len_max]u8 = @splat('a');
+    try expectResults({}, base ++ "\"runner\":\"" ++ at_limit ++ "\"}");
+    try expectResults(error.ResultsUnsafeString, base ++ "\"runner\":\"" ++ at_limit ++ "a\"}");
+}
+
+test "validateResults: nesting is at most 6 deep" {
+    const base = "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\",";
+    // The document is depth 1; five more containers reach 6.
+    try expectResults({}, base ++ "\"x\":[[[[[]]]]]}");
+    try expectResults({}, base ++ "\"x\":{\"a\":{\"b\":{\"c\":{\"d\":{}}}}}}");
+    try expectResults(error.ResultsTooDeep, base ++ "\"x\":[[[[[[]]]]]]}");
+    try expectResults(error.ResultsTooDeep, base ++ "\"x\":{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{}}}}}}}");
+}
+
+test "validateResults: runner and zig_version are strings when present" {
+    const base = "{\"benchmarks\":[],\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"c5c65f46\",";
+    try expectResults(error.ResultsBadField, base ++ "\"runner\":1}");
+    try expectResults(error.ResultsBadField, base ++ "\"zig_version\":null}");
+}
+
+test "every results error is a refusal, and fetch failures are not" {
+    for ([_]anyerror{
+        error.ResultsLogTooLarge,  error.ResultsMissing,        error.ResultsAmbiguous,         error.ResultsBadBase64,
+        error.ResultsTooLarge,     error.ResultsInvalidJson,    error.ResultsNotObject,         error.ResultsTooDeep,
+        error.ResultsUnsafeString, error.ResultsBadBenchmarks,  error.ResultsTooManyBenchmarks, error.ResultsBadTimestamp,
+        error.ResultsBadCommit,    error.ResultsCommitNotInRun, error.ResultsBadField,
+    }) |err| try testing.expect(isRefusal(err));
+    for ([_]anyerror{ error.GithubHttpStatus, error.DownloadHttpStatus, error.UnsafeRedirect, error.ConnectionRefused, error.OutOfMemory }) |err|
+        try testing.expect(!isRefusal(err));
+}
+
+test "extractResults takes the one marker line right after the log timestamp" {
+    const encoded = "eyJhIjoxfQ=="; // {"a":1}
+    const log = "\xef\xbb\xbf2026-12-22T12:30:19.0000000Z ##[group]Run printf 'benchmark-results-base64: %s\\n' \"$RESULTS\"\r\n" ++
+        "2026-12-22T12:30:19.1000000Z   echo benchmark-results-base64: aGk=\n" ++
+        "2026-12-22T12:30:20.1234567Z benchmark-results-base64: " ++ encoded ++ "\r\n" ++
+        "2026-12-22T12:30:20.2000000Z ##[endgroup]\n";
+    const decoded = try extractResults(testing.allocator, log);
+    defer testing.allocator.free(decoded);
+    try testing.expectEqualStrings("{\"a\":1}", decoded);
+}
+
+test "extractResults refuses no line, two lines, a mid-line marker, bad base64 and oversized results" {
+    const line = "2026-12-22T12:30:20.1234567Z benchmark-results-base64: eyJhIjoxfQ==\n";
+    try testing.expectError(error.ResultsMissing, extractResults(testing.allocator, ""));
+    try testing.expectError(error.ResultsMissing, extractResults(testing.allocator, "2026-12-22T12:30:20Z hello\n"));
+    try testing.expectError(error.ResultsAmbiguous, extractResults(testing.allocator, line ++ line));
+    // The marker later in the text, or without a log timestamp before it.
+    try testing.expectError(error.ResultsMissing, extractResults(testing.allocator, "2026-12-22T12:30:20Z note benchmark-results-base64: eyJhIjoxfQ==\n"));
+    try testing.expectError(error.ResultsMissing, extractResults(testing.allocator, "benchmark-results-base64: eyJhIjoxfQ==\n"));
+    try testing.expectError(error.ResultsMissing, extractResults(testing.allocator, "x benchmark-results-base64: eyJhIjoxfQ==\n"));
+    try testing.expectError(error.ResultsMissing, extractResults(testing.allocator, "2026-12-22T12:30:20Z  benchmark-results-base64: eyJhIjoxfQ==\n"));
+    try testing.expectError(error.ResultsBadBase64, extractResults(testing.allocator, "2026-12-22T12:30:20Z benchmark-results-base64: eyJhIjoxfQ\n"));
+    try testing.expectError(error.ResultsBadBase64, extractResults(testing.allocator, "2026-12-22T12:30:20Z benchmark-results-base64: ey!hIjoxfQ==\n"));
+    try testing.expectError(error.ResultsBadBase64, extractResults(testing.allocator, "2026-12-22T12:30:20Z benchmark-results-base64: eyJhIjoxfQ== x\n"));
+
+    const encoder = std.base64.standard.Encoder;
+    const raw = try testing.allocator.alloc(u8, results_bytes_max + 1);
+    defer testing.allocator.free(raw);
+    @memset(raw, 'a');
+    const prefix = "2026-12-22T12:30:20Z " ++ results_marker;
+    const big = try testing.allocator.alloc(u8, prefix.len + encoder.calcSize(raw.len));
+    defer testing.allocator.free(big);
+    @memcpy(big[0..prefix.len], prefix);
+    _ = encoder.encode(big[prefix.len..], raw);
+    try testing.expectError(error.ResultsTooLarge, extractResults(testing.allocator, big));
+    // Exactly the limit is accepted.
+    const at_limit = big[0 .. prefix.len + encoder.calcSize(results_bytes_max)];
+    _ = encoder.encode(at_limit[prefix.len..], raw[0..results_bytes_max]);
+    const decoded = try extractResults(testing.allocator, at_limit);
+    defer testing.allocator.free(decoded);
+    try testing.expectEqual(results_bytes_max, decoded.len);
+}
+
+test "findHandoverJob picks the successful hand-over job by its exact name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try testing.expectEqual(@as(?i64, 3), try findHandoverJob(alloc,
+        \\{"total_count":3,"jobs":[{"id":1,"name":"Benchmark","conclusion":"success"},{"id":2,"name":"Hand over the benchmark results (retry)","conclusion":"success"},{"id":3,"name":"Hand over the benchmark results","conclusion":"success","steps":[]}]}
+    ));
+    try testing.expectEqual(@as(?i64, null), try findHandoverJob(alloc,
+        \\{"jobs":[{"id":3,"name":"Hand over the benchmark results","conclusion":"failure"},{"id":4,"name":"Hand over the benchmark results","conclusion":null}]}
+    ));
+    // Runs from before the hand-over have no such job.
+    try testing.expectEqual(@as(?i64, null), try findHandoverJob(alloc, "{\"jobs\":[{\"id\":5,\"name\":\"Publish benchmark dashboard\",\"conclusion\":\"success\"}]}"));
+    try testing.expectError(error.GithubInvalidJson, findHandoverJob(alloc, "{"));
+}
+
+const fixture_baseline = @embedFile("testdata/benchmark-history/baseline.json");
+const fixture_latest = @embedFile("testdata/benchmark-history/latest.json");
+const fixture_new_run = @embedFile("testdata/benchmark-history/new-run.json");
+const fixture_gained = @embedFile("testdata/benchmark-history/gained.json");
+const fixture_python_sample = @embedFile("testdata/benchmark-history/python-sample.json");
+
+/// `latest` with `run_id`, as the JS `recordRun` built its entry.
+fn fixtureEntry(allocator: Allocator, latest: []const u8, run_id: []const u8) !std.json.Value {
+    var value = try parseResultsForTest(allocator, latest);
+    try value.object.put(allocator, "run_id", .{ .string = run_id });
+    return value;
+}
+
+test "pythonJson matches Python's json.dumps(indent=2) for non-ASCII and controls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var object: std.json.ObjectMap = .empty;
+    try object.put(alloc, "a", .{ .string = "é😀\x7f\n\t\x01\x08\x0c\r/" });
+    try testing.expectEqualStrings("{\n  \"a\": \"\\u00e9\\ud83d\\ude00\\u007f\\n\\t\\u0001\\b\\f\\r/\"\n}\n", try pythonJsonAlloc(alloc, .{ .object = object }));
+    try testing.expectEqualStrings("[]\n", try pythonJsonAlloc(alloc, .{ .array = .init(alloc) }));
+    try testing.expectEqualStrings("{}\n", try pythonJsonAlloc(alloc, .{ .object = .empty }));
+}
+
+test "pythonJson reproduces history files that Python wrote, byte for byte" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Ints, floats such as 223.865, 0.1, -2.5e-07 and 3.0, nested objects and
+    // arrays, empty containers, literals and non-ASCII text.
+    for ([_][]const u8{ fixture_python_sample, fixture_baseline, fixture_new_run, fixture_gained }) |bytes| {
+        const document = try parseHistoryDocument(alloc, bytes);
+        try testing.expectEqualStrings(bytes, try pythonJsonAlloc(alloc, .{ .array = document }));
+    }
+}
+
+test "record: a new run is appended and the earlier bytes do not change" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var history = try parseHistoryDocument(alloc, fixture_baseline);
+    try testing.expect(needsRecord(history.items, "333"));
+    try testing.expect(try recordRun(&history, try fixtureEntry(alloc, fixture_latest, "333"), "333"));
+    try testing.expectEqualStrings(fixture_new_run, try pythonJsonAlloc(alloc, .{ .array = history }));
+}
+
+test "record: the same run that already has Postgres numbers is unchanged" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var history = try parseHistoryDocument(alloc, fixture_baseline);
+    // Run 222 already has postgres; this run's results carry it too.
+    try testing.expect(!needsRecord(history.items, "222"));
+    try testing.expect(!try recordRun(&history, try fixtureEntry(alloc, fixture_latest, "222"), "222"));
+    try testing.expectEqualStrings(fixture_baseline, try pythonJsonAlloc(alloc, .{ .array = history }));
+}
+
+test "record: the same run without Postgres numbers, but with them now, gains them in place" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var history = try parseHistoryDocument(alloc, fixture_baseline);
+    try testing.expect(needsRecord(history.items, "111"));
+    try testing.expect(try recordRun(&history, try fixtureEntry(alloc, fixture_latest, "111"), "111"));
+    try testing.expectEqual(@as(usize, 2), history.items.len);
+    try testing.expectEqualStrings("111", history.items[0].object.get("run_id").?.string);
+    try testing.expectEqualStrings(fixture_gained, try pythonJsonAlloc(alloc, .{ .array = history }));
+}
+
+test "record: the same run with no Postgres numbers on either side is unchanged" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var history = try parseHistoryDocument(alloc, fixture_baseline);
+    var entry = try fixtureEntry(alloc, fixture_latest, "111");
+    _ = entry.object.orderedRemove("postgres");
+    try testing.expect(!try recordRun(&history, entry, "111"));
+    try testing.expectEqualStrings(fixture_baseline, try pythonJsonAlloc(alloc, .{ .array = history }));
+}
+
+test "record: a history that is not an array of objects is an error" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "{}", "[1]", "[null]", "{\"not\": \"an array\"}\n", "[" }) |bytes|
+        try testing.expectError(error.InvalidHistory, parseHistoryDocument(arena.allocator(), bytes));
+}
+
+test "record: a numeric run_id in the history still matches" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const history = try parseHistoryDocument(arena.allocator(), "[{\"run_id\": 444, \"postgres\": {}}]");
+    try testing.expectEqual(@as(?usize, 0), findRun(history.items, "444"));
+    try testing.expect(!needsRecord(history.items, "444"));
+}
+
+test "buildEntry stamps run_id and workflow_run_url from the API over the results' own" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const results = try parseResultsForTest(alloc, "{\"commit\":\"c5c65f46\",\"run_id\":\"1\",\"workflow_run_url\":\"https://evil.invalid/\",\"benchmarks\":[]}");
+    const entry = try buildEntry(alloc, results, candidate_run, "100");
+    try testing.expectEqualStrings(
+        \\{
+        \\  "commit": "c5c65f46",
+        \\  "run_id": "100",
+        \\  "workflow_run_url": "https://github.com/thalamihq/orchengine/actions/runs/100",
+        \\  "benchmarks": []
+        \\}
+        \\
+    , try pythonJsonAlloc(alloc, entry));
+}
+
+test "dashboardNeedsUpload until the published pair matches the current blobs" {
+    // First run after deploy: nothing published yet.
+    try testing.expect(dashboardNeedsUpload(.{ .last_timestamp = "" }, "h1", "i1"));
+    try testing.expect(dashboardNeedsUpload(.{ .last_timestamp = "", .dashboard_history_sha = "h1" }, "h1", "i1"));
+    const published = State{ .last_timestamp = "", .dashboard_history_sha = "h1", .dashboard_index_sha = "i1" };
+    try testing.expect(!dashboardNeedsUpload(published, "h1", "i1"));
+    try testing.expect(dashboardNeedsUpload(published, "h2", "i1"));
+    try testing.expect(dashboardNeedsUpload(published, "h1", "i2"));
+}
+
+test "refused runs are remembered, newest kept" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var state = State{ .last_timestamp = "" };
+    try testing.expect(!isRefused(state, 7));
+    var ids: []const i64 = &.{};
+    for (1..refused_runs_kept + 6) |id| ids = try appendRefused(alloc, ids, @intCast(id));
+    try testing.expectEqual(@as(usize, refused_runs_kept), ids.len);
+    try testing.expectEqual(@as(i64, 6), ids[0]);
+    try testing.expectEqual(@as(i64, refused_runs_kept + 5), ids[ids.len - 1]);
+    state.refused_run_ids = ids;
+    try testing.expect(isRefused(state, refused_runs_kept + 5));
+    try testing.expect(!isRefused(state, 5));
+}
+
+test "parseState reads older files with the new markers as null and round-trips them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const old = try parseState(alloc, "{\"last_timestamp\":\"2026-12-09T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":49154435962}");
+    try testing.expect(old.value.refused_run_ids == null);
+    try testing.expect(old.value.dashboard_history_sha == null);
+    try testing.expect(old.value.dashboard_index_sha == null);
+    try testing.expectEqual(@as(i64, 49154435962), old.value.last_failed_run_id.?);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try alloc.print(".zig-cache/tmp/{s}/state.json", .{&tmp.sub_path});
+    try saveState(alloc, testing.io, path, .{ .last_timestamp = "t", .refused_run_ids = &.{ 1, 2 }, .dashboard_history_sha = "h", .dashboard_index_sha = "i" });
+    const loaded = (try loadState(alloc, testing.io, path)).?;
+    try testing.expectEqualSlices(i64, &.{ 1, 2 }, loaded.refused_run_ids.?);
+    try testing.expectEqualStrings("h", loaded.dashboard_history_sha.?);
+    try testing.expectEqualStrings("i", loaded.dashboard_index_sha.?);
+}
+
+test "githubDownload follows the redirect once, without the Authorization header" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+    var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    const server = try addr.listen(io, .{});
+    const port = server.socket.address.getPort();
+    var mock: MockGithubServer = .{
+        .server = server,
+        .response = try alloc.print("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/blob/log.txt?sig=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{port}),
+        .second_response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    };
+    defer mock.server.deinit(io);
+    var thread = try std.Thread.spawn(.{}, mockGithubServe, .{&mock});
+    var joined = false;
+    defer if (!joined) thread.join();
+    var client: std.http.Client = .{ .allocator = alloc, .io = io };
+    defer client.deinit();
+    const url = try alloc.print("http://127.0.0.1:{d}/actions/jobs/1/logs", .{port});
+    const body = githubDownload(alloc, &client, "mock-token-123", url, 1024);
+    thread.join();
+    joined = true;
+    try testing.expectEqualStrings("hello", try body);
+    try testing.expectEqual(@as(usize, 2), mock.count);
+    try testing.expect(mem.find(u8, mock.request_buf[0..mock.request_len], "Authorization: Bearer mock-token-123") != null);
+    const second = mock.second_buf[0..mock.second_len];
+    try testing.expect(mem.startsWith(u8, second, "GET /blob/log.txt?sig=abc "));
+    try testing.expect(mem.find(u8, second, "Authorization") == null);
+    try testing.expect(mem.find(u8, second, "mock-token-123") == null);
+}
+
+test "githubDownload refuses a redirect that changes the scheme and caps the body" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+    {
+        var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        const server = try addr.listen(io, .{});
+        const port = server.socket.address.getPort();
+        var mock: MockGithubServer = .{ .server = server, .response = "HTTP/1.1 302 Found\r\nLocation: ftp://example.invalid/log\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" };
+        defer mock.server.deinit(io);
+        var thread = try std.Thread.spawn(.{}, mockGithubServe, .{&mock});
+        var client: std.http.Client = .{ .allocator = alloc, .io = io };
+        defer client.deinit();
+        const result = githubDownload(alloc, &client, "t", try alloc.print("http://127.0.0.1:{d}/logs", .{port}), 1024);
+        thread.join();
+        try testing.expectError(error.UnsafeRedirect, result);
+        try testing.expectEqual(@as(usize, 1), mock.count);
+    }
+    {
+        var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        const server = try addr.listen(io, .{});
+        const port = server.socket.address.getPort();
+        var mock: MockGithubServer = .{ .server = server, .response = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789" };
+        defer mock.server.deinit(io);
+        var thread = try std.Thread.spawn(.{}, mockGithubServe, .{&mock});
+        var client: std.http.Client = .{ .allocator = alloc, .io = io };
+        defer client.deinit();
+        const result = githubDownload(alloc, &client, "t", try alloc.print("http://127.0.0.1:{d}/logs", .{port}), 9);
+        thread.join();
+        try testing.expectError(error.ResponseTooLarge, result);
     }
 }

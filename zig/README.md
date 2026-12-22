@@ -543,3 +543,85 @@ A commit that has the status is never tried again, also when its report was
 refused. A failed download or upload is retried after 5 minutes; `zigdepends`
 failing 3 times in a row on a commit refuses it. The bucket
 deletes old reports by its own lifecycle rule; the status keeps its link.
+
+## benchmark-worker
+
+Records the nightly benchmark runs of `thalamihq/orchengine`, publishes the
+dashboard, and posts summaries to the `#benchmarks` Zulip stream. It holds the
+keys that write the history and the dashboard, so CI does not.
+`src/benchmark_worker.zig` describes the rules.
+
+The `benchmark.yml` workflow hands its results over in the log of its
+`Hand over the benchmark results` job, as one line
+`benchmark-results-base64: <base64>`. For each new completed scheduled or
+manual run on `main`, the worker reads that line, checks the results strictly
+(the dashboard renders them as HTML), and commits them to
+`data/history.json` of `thalamihq/orchengine-benchmarks`. Results it refuses are
+logged and never tried again. When the history or `index.html` there changed, it
+uploads both to the report store, where
+`https://reports.thalamihq.com/benchmarks/` serves them behind Cloudflare
+Access.
+
+It needs `curl` 8.3 or newer. Build it from `main`:
+
+```bash
+cd ~/Projects/orchengine-tools/zig
+zig build -Doptimize=safe
+install -m 755 zig-out/bin/benchmark-worker ~/.local/bin/
+```
+
+`~/.config/benchmark-worker/env`, readable only by its user (`chmod 600`):
+
+```sh
+# Fine-grained token: thalamihq/orchengine Actions read, and
+# thalamihq/orchengine-benchmarks Contents read and write.
+GITHUB_TOKEN=
+ZULIP_SERVER=
+ZULIP_EMAIL=
+ZULIP_API_KEY=
+# S3 endpoint and bucket.
+REPORT_STORE_URL=https://ACCOUNT_ID.r2.cloudflarestorage.com/ci-reports
+# Key that can read and write objects in this bucket only.
+REPORT_STORE_KEY_ID=
+REPORT_STORE_KEY_SECRET=
+```
+
+`~/.config/systemd/user/benchmark-worker.service`:
+
+```ini
+[Unit]
+Description=OrchEngine benchmark worker
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/benchmark-worker/env
+ExecStart=%h/.local/bin/benchmark-worker
+```
+
+`~/.config/systemd/user/benchmark-worker.timer`:
+
+```ini
+[Unit]
+Description=Run the OrchEngine benchmark worker every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+The state is in `~/.local/state/benchmark-worker/state.json` (`--state FILE`
+moves it). See what a tick would do without committing, uploading, posting or
+writing state:
+
+```bash
+set -a; . ~/.config/benchmark-worker/env; set +a
+~/.local/bin/benchmark-worker --check-only
+```
+
+A commit that conflicts with another change of the history stops the tick; the
+next tick retries. Any other failure fails the unit and is retried by the next
+tick.
