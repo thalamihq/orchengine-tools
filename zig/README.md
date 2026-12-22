@@ -556,9 +556,10 @@ The `benchmark.yml` workflow hands its results over in the log of its
 `benchmark-results-base64: <base64>`. For each new completed scheduled or
 manual run on `main`, the worker reads that line, checks the results strictly
 (the dashboard renders them as HTML), and commits them to
-`data/history.json` of `thalamihq/orchengine-benchmarks`. Results it refuses are
-logged and never tried again. When the history or `index.html` there changed, it
-uploads both to the report store, where
+`data/history.json` of `thalamihq/orchengine-benchmarks`. Results it refuses, and
+logs that are gone, are not tried again until the run is re-run. When the history
+or `index.html` there changed and every history entry passes the same injection
+rules, it uploads both to the report store, where
 `https://reports.thalamihq.com/benchmarks/` serves them behind Cloudflare
 Access.
 
@@ -595,6 +596,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=10min
 EnvironmentFile=%h/.config/benchmark-worker/env
 ExecStart=%h/.local/bin/benchmark-worker
 ```
@@ -622,6 +624,10 @@ set -a; . ~/.config/benchmark-worker/env; set +a
 ~/.local/bin/benchmark-worker --check-only
 ```
 
-A commit that conflicts with another change of the history stops the tick; the
-next tick retries. Any other failure fails the unit and is retried by the next
-tick.
+Besides the summaries, it posts to the `Benchmark publishing` topic of
+`#benchmarks`: one message when it refuses a run attempt (the run link and the
+reason, nothing from the results), and one when publishing starts failing, not
+again until a tick publishes without failing. A publish failure never stops the
+summaries: an error on one run leaves the next runs and the dashboard going, a
+conflicting or failed commit skips the rest of publishing, and either way the
+unit exits non-zero and the next tick retries.

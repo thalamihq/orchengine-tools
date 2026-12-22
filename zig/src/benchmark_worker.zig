@@ -11,17 +11,25 @@
 //!    manual run on `main` of thalamihq/orchengine, oldest first, that the
 //!    history lacks (or has without `postgres`, which a re-run can add), the
 //!    worker downloads that job's log, decodes the results and validates them
-//!    strictly (`validateResults`: the dashboard renders them as HTML). A run
-//!    whose results are refused is remembered and never tried again; a run
-//!    without the job (older runs) is skipped. Accepted results become a
-//!    history entry with `run_id` and `workflow_run_url` from the API
-//!    (`recordRun`: append, or replace in place when only the new one has
-//!    `postgres`), written as Python `json.dumps(indent=2)` would, and
-//!    committed to `orchengine-benchmarks` `data/history.json` with one
-//!    contents-API commit per run. A conflicting commit stops this tick; the
-//!    next tick retries. When the history or `index.html` blob differs from
-//!    the pair last published, both are uploaded to the report store under
-//!    `benchmarks/`, served at `dashboard_url`.
+//!    strictly (`validateResults`: the dashboard renders them as HTML). A
+//!    refused attempt, or a log that is gone (404/410), is remembered, posted
+//!    once to Zulip (`publishing_topic`: run link and reason only) and not
+//!    tried again until a re-run; a run without the job (older runs) is
+//!    skipped. Accepted results become a history entry with `run_id` and
+//!    `workflow_run_url` from the API (`recordRun`: append, or replace in
+//!    place when only the new one has `postgres`), written as Python
+//!    `json.dumps(indent=2)` would, and committed to `orchengine-benchmarks`
+//!    `data/history.json` with one contents-API commit per run. When every
+//!    history entry passes the injection rules and the history or
+//!    `index.html` blob differs from the pair last published, both are
+//!    uploaded to the report store under `benchmarks/`, served at
+//!    `dashboard_url`.
+//!
+//!    Failures: an error on one run is logged and the next run is tried; a
+//!    failed or conflicting commit skips the rest of publishing and the
+//!    summaries use the history fetched again. Either way the summaries still
+//!    run, the first failure of an episode is posted once to Zulip, and the
+//!    tick exits non-zero; the next tick retries.
 //! 2. Summaries. Posts each new history entry as the first message of its
 //!    own per-run topic (`formatTopic`), then the failure and stale reports.
 //!
@@ -29,10 +37,9 @@
 //! the Authorization header, so the token never leaves api.github.com.
 //!
 //! State (`{"last_timestamp", "last_missing_report_for", "last_failed_run_id",
-//! "refused_run_ids", "checked_attempts", "dashboard_history_sha",
-//! "dashboard_index_sha"}`; the
-//! markers are null until checkpointed, and older files without them parse
-//! as null):
+//! "checked_attempts", "dashboard_history_sha", "dashboard_index_sha",
+//! "publish_failing"}`; the markers are null (false) until checkpointed, and
+//! older files without them parse that way):
 //!   * No cursor: bootstrap at the latest entry, post no summaries. The
 //!     failed-run and stale checks below still apply.
 //!   * Otherwise replay entries after the cursor in order, checkpointing
@@ -90,8 +97,12 @@ const results_bytes_max = 1024 * 1024;
 const benchmarks_max = 1000;
 const results_string_len_max = 300;
 const results_depth_max = 6;
-/// Refused runs remembered; the run listing only reaches 20 runs back.
-const refused_runs_kept = 50;
+/// Settled attempts remembered; the run listing only reaches 20 runs back.
+const attempts_kept = 50;
+/// Results must be timestamped within the run's lifetime, give or take this.
+const run_timestamp_slack_sec: i64 = 5 * 60;
+/// Zulip topic of refusal and publish-failure notices.
+const publishing_topic = "Benchmark publishing";
 /// Honest fallback link for historical entries that carry no source-run
 /// provenance: the workflow's run listing, not some specific run.
 const workflow_runs_url = "https://github.com/thalamihq/orchengine/actions/workflows/benchmark.yml";
@@ -147,6 +158,7 @@ const WorkflowRun = struct {
     conclusion: ?[]const u8 = null,
     head_sha: []const u8 = "",
     created_at: []const u8 = "",
+    updated_at: []const u8 = "",
     html_url: []const u8 = "",
     /// 1 for the first attempt; a re-run raises it.
     run_attempt: i64 = 1,
@@ -178,17 +190,17 @@ const State = struct {
     /// Newest failed workflow run id already reported (null in legacy
     /// state files).
     last_failed_run_id: ?i64 = null,
-    /// Runs whose results were refused, newest last, at most
-    /// `refused_runs_kept`; never tried again.
-    refused_run_ids: ?[]const i64 = null,
-    /// Runs recorded without `postgres` whose hand-over was checked and
-    /// added nothing, with the attempt checked, newest last, at most
-    /// `refused_runs_kept`. Checked again only after a re-run.
+    /// Settled run attempts, newest last, at most `attempts_kept`: results
+    /// refused, or a recorded run's hand-over that added nothing. Such a run
+    /// is checked again only after a re-run raises its `run_attempt`.
     checked_attempts: ?[]const CheckedAttempt = null,
     /// Blob shas of the history and `index.html` last uploaded to the
     /// report store; null until the first upload.
     dashboard_history_sha: ?[]const u8 = null,
     dashboard_index_sha: ?[]const u8 = null,
+    /// Set when a publish failure was announced on Zulip, cleared by the next
+    /// tick that publishes without one: one message per failure episode.
+    publish_failing: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -227,27 +239,106 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     // committed or posted, so no marker is silently reset and overwritten.
     var state: State = try loadState(allocator, io, config.state_path) orelse .{ .last_timestamp = "" };
 
-    const workflow_runs = try fetchWorkflowRuns(allocator, &client, config.github_token);
-    var history = try fetchBlob(ctx, history_path);
-
-    // Publish first, so a run recorded now gets its summary in this tick.
-    // Any other publish failure still lets the summaries run, then fails
-    // the tick so the timer unit shows it.
-    var publish_error: ?anyerror = null;
-    publish(ctx, workflow_runs, &history, &state) catch |err| switch (err) {
-        error.HistoryConflict => {
-            std.log.warn("data/history.json changed while recording a run; stopping this tick, the next one retries", .{});
-            return;
-        },
-        else => {
-            std.log.err("publishing the benchmark results failed: {t}", .{err});
-            publish_error = err;
-        },
-    };
-
-    try postSummaries(ctx, zclient, history.bytes, workflow_runs, &state);
-    if (publish_error) |err| return err;
+    var backend: GithubBackend = .{ .allocator = allocator, .ctx = ctx, .zclient = zclient };
+    try tick(&backend, &state);
 }
+
+/// One tick: publish, announce publishing trouble, then the summaries. A
+/// publish failure never skips the summaries; it is returned at the end so
+/// the unit fails. `backend` does the I/O (`GithubBackend`; a fake in tests).
+fn tick(backend: anytype, state: *State) !void {
+    var failure: ?anyerror = null;
+    const workflow_runs: []const WorkflowRun = backend.listRuns() catch |err| blk: {
+        noteFailure(&failure, "listing the benchmark runs", err);
+        break :blk &.{};
+    };
+    var history = try backend.fetchHistory();
+    // Publish first, so a run recorded now gets its summary in this tick.
+    publish(backend, workflow_runs, &history, state, &failure) catch |err| {
+        // A conflict or a failed commit: what GitHub holds is not `history`.
+        noteFailure(&failure, "recording the benchmark history", err);
+        history = try backend.fetchHistory();
+    };
+    try announcePublishing(backend, state, failure);
+    try backend.summarize(history.bytes, workflow_runs, state);
+    if (failure) |err| return err;
+}
+
+/// Logs a publish failure and keeps the first for the exit status. Warn
+/// level: the tick goes on, and `announcePublishing` posts the episode.
+fn noteFailure(failure: *?anyerror, what: []const u8, err: anyerror) void {
+    std.log.warn("{s} failed: {t}", .{ what, err });
+    if (failure.* == null) failure.* = err;
+}
+
+/// Posts one message per publish-failure episode, and ends the episode on the
+/// first tick without a failure. The message names the error only.
+fn announcePublishing(backend: anytype, state: *State, failure: ?anyerror) !void {
+    const err = failure orelse {
+        if (!state.publish_failing) return;
+        state.publish_failing = false;
+        return backend.save(state.*);
+    };
+    if (state.publish_failing) return;
+    const text = try backend.allocator.print("**Benchmark publishing failed** · `{t}` · see the benchmark-worker log; the next tick retries", .{err});
+    backend.notify(text) catch |notify_err| {
+        std.log.warn("posting the publish failure failed: {t}", .{notify_err});
+        return;
+    };
+    state.publish_failing = true;
+    try backend.save(state.*);
+}
+
+/// The real I/O of a tick: GitHub, the report store and Zulip. Honours
+/// `--check-only`: nothing is committed, uploaded, posted or saved.
+const GithubBackend = struct {
+    allocator: Allocator,
+    ctx: Ctx,
+    zclient: zulip.Client,
+
+    fn listRuns(self: *GithubBackend) ![]const WorkflowRun {
+        return fetchWorkflowRuns(self.allocator, self.ctx.client, self.ctx.config.github_token);
+    }
+
+    fn fetchHistory(self: *GithubBackend) !Blob {
+        return fetchBlob(self.ctx, history_path);
+    }
+
+    fn downloadResults(self: *GithubBackend, workflow_run: WorkflowRun) !?std.json.Value {
+        return fetchResults(self.ctx, workflow_run);
+    }
+
+    fn commit(self: *GithubBackend, bytes: []const u8, sha: []const u8, run_id: i64) ![]const u8 {
+        if (self.ctx.config.check_only) {
+            std.debug.print("would record benchmark run {d} in {s}\n", .{ run_id, history_path });
+            return sha;
+        }
+        const new_sha = try commitHistory(self.ctx, bytes, sha, run_id);
+        std.log.info("recorded benchmark run {d}", .{run_id});
+        return new_sha;
+    }
+
+    fn uploadDashboard(self: *GithubBackend, history: Blob, state: *State) !void {
+        return publishDashboard(self.ctx, history, state);
+    }
+
+    fn notify(self: *GithubBackend, text: []const u8) !void {
+        if (self.ctx.config.check_only) {
+            std.debug.print("topic: {s}\n{s}\n\n", .{ publishing_topic, text });
+            return;
+        }
+        try self.zclient.slackIncoming("benchmarks", publishing_topic, text);
+    }
+
+    fn save(self: *GithubBackend, state: State) !void {
+        if (self.ctx.config.check_only) return;
+        try saveState(self.allocator, self.ctx.io, self.ctx.config.state_path, state);
+    }
+
+    fn summarize(self: *GithubBackend, history_bytes: []const u8, workflow_runs: []const WorkflowRun, state: *State) !void {
+        return postSummaries(self.ctx, self.zclient, history_bytes, workflow_runs, state);
+    }
+};
 
 /// The Zulip half of a tick: new entries, failed runs, stale history.
 fn postSummaries(ctx: Ctx, zclient: zulip.Client, history_bytes: []const u8, workflow_runs: []const WorkflowRun, state: *State) !void {
@@ -681,42 +772,69 @@ fn daysFromCivil(year_in: i64, month: i64, day: i64) i64 {
 // ---------------------------------------------------------------------------
 // Publish: record handed-over results, then upload the dashboard
 
-/// Records the results of each new run (one commit per run) and uploads the
-/// dashboard when it changed. `history` follows every commit.
-fn publish(ctx: Ctx, runs: []const WorkflowRun, history: *Blob, state: *State) !void {
-    var document = try parseHistoryDocument(ctx.allocator, history.bytes);
-    const candidates = try publishCandidates(ctx.allocator, runs);
-    for (candidates) |workflow_run| {
-        const run_id = try ctx.allocator.print("{d}", .{workflow_run.id});
-        if (!shouldCheckRun(document.items, state.*, workflow_run, run_id)) continue;
-        // Recorded without postgres: only a re-run can add it, so remember
-        // this attempt when it adds nothing.
-        const recorded = findRun(document.items, run_id) != null;
-        const maybe_results = fetchResults(ctx, workflow_run) catch |err| {
-            if (!isRefusal(err)) return err;
-            std.log.warn("refusing the results of benchmark run {d}: {t}", .{ workflow_run.id, err });
-            try refuseRun(ctx, state, workflow_run.id);
-            continue;
-        };
-        // No hand-over job: a run from before the hand-over, already recorded.
-        const changed = if (maybe_results) |results|
-            try recordRun(&document, try buildEntry(ctx.allocator, results, workflow_run, run_id), run_id)
-        else
-            false;
-        if (!changed) {
-            if (recorded) try rememberAttempt(ctx, state, workflow_run);
-            continue;
-        }
-        const bytes = try pythonJsonAlloc(ctx.allocator, .{ .array = document });
-        if (ctx.config.check_only) {
-            std.debug.print("would record benchmark run {d} in {s}\n", .{ workflow_run.id, history_path });
-        } else {
-            history.sha = try commitHistory(ctx, bytes, history.sha, workflow_run.id);
-            std.log.info("recorded benchmark run {d}", .{workflow_run.id});
-        }
-        history.bytes = bytes;
+/// Records the results of each new run (one commit per run), then uploads
+/// the dashboard when it changed. An error on one run is noted in `failure`
+/// and the next run is tried, so one bad run blocks nothing; a run that
+/// failed that way is retried next tick and may then land after later runs.
+/// Returns an error, and skips the rest, only when a commit failed (a
+/// conflict included): the history on GitHub is then not `history`.
+fn publish(backend: anytype, runs: []const WorkflowRun, history: *Blob, state: *State, failure: *?anyerror) !void {
+    const allocator = backend.allocator;
+    var document = try parseHistoryDocument(allocator, history.bytes);
+    for (try publishCandidates(allocator, runs)) |workflow_run| {
+        try publishRun(backend, workflow_run, &document, history, state, failure);
     }
-    try publishDashboard(ctx, history.*, state);
+    validateHistoryEntries(allocator, document.items) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return noteFailure(failure, "checking the history before the dashboard upload", err);
+    };
+    backend.uploadDashboard(history.*, state) catch |err| noteFailure(failure, "uploading the dashboard", err);
+}
+
+fn publishRun(backend: anytype, workflow_run: WorkflowRun, document: *std.json.Array, history: *Blob, state: *State, failure: *?anyerror) !void {
+    const allocator = backend.allocator;
+    const run_id = try allocator.print("{d}", .{workflow_run.id});
+    if (!shouldCheckRun(document.items, state.*, workflow_run, run_id)) return;
+    // Recorded without postgres: only a re-run can add it, so remember this
+    // attempt when it adds nothing.
+    const recorded = findRun(document.items, run_id) != null;
+    const maybe_results = backend.downloadResults(workflow_run) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        if (isRefusal(err)) return refuseAttempt(backend, state, workflow_run, err, failure);
+        std.log.warn("benchmark run {d} attempt {d} is retried next tick", .{ workflow_run.id, workflow_run.run_attempt });
+        return noteFailure(failure, "fetching the handed-over results", err);
+    };
+    // No hand-over job: a run from before the hand-over, already recorded.
+    const changed = if (maybe_results) |results|
+        try recordRun(document, try buildEntry(allocator, results, workflow_run, run_id), run_id)
+    else
+        false;
+    if (!changed) {
+        if (recorded) {
+            std.log.info("benchmark run {d} attempt {d} adds nothing to its entry", .{ workflow_run.id, workflow_run.run_attempt });
+            try settleAttempt(backend, state, workflow_run);
+        }
+        return;
+    }
+    const bytes = try pythonJsonAlloc(allocator, .{ .array = document.* });
+    history.sha = try backend.commit(bytes, history.sha, workflow_run.id);
+    history.bytes = bytes;
+}
+
+/// Remembers the refused attempt, then says so once on Zulip: the run link
+/// and the reason, nothing from the results.
+fn refuseAttempt(backend: anytype, state: *State, workflow_run: WorkflowRun, reason: anyerror, failure: *?anyerror) !void {
+    std.log.warn("refusing the results of benchmark run {d} attempt {d}: {t}", .{ workflow_run.id, workflow_run.run_attempt, reason });
+    try settleAttempt(backend, state, workflow_run);
+    const text = try backend.allocator.print("**Benchmark results refused** · [run {d}]({s}) attempt {d} · `{t}`", .{
+        workflow_run.id, try runUrl(backend.allocator, workflow_run), workflow_run.run_attempt, reason,
+    });
+    backend.notify(text) catch |err| noteFailure(failure, "posting a refusal", err);
+}
+
+fn runUrl(allocator: Allocator, workflow_run: WorkflowRun) ![]const u8 {
+    if (workflow_run.html_url.len > 0) return workflow_run.html_url;
+    return allocator.print("https://github.com/thalamihq/orchengine/actions/runs/{d}", .{workflow_run.id});
 }
 
 /// Completed scheduled or manual runs of thalamihq/orchengine `main`,
@@ -740,32 +858,31 @@ fn isPublishCandidate(workflow_run: WorkflowRun) bool {
     return mem.eql(u8, branch, "main") and mem.eql(u8, repository.full_name, "thalamihq/orchengine");
 }
 
-/// Whether the run's hand-over is worth downloading: not refused, and either
-/// not in the history, or there without `postgres` and re-run since the
-/// attempt last checked.
+/// Whether the run's hand-over is worth downloading: not if its entry has
+/// `postgres` already, nor if this attempt is settled (refused, or found to
+/// add nothing). A run not in the history is checked until it is recorded
+/// or refused.
 fn shouldCheckRun(history: []const std.json.Value, state: State, workflow_run: WorkflowRun, run_id: []const u8) bool {
-    if (isRefused(state, workflow_run.id)) return false;
-    const index = findRun(history, run_id) orelse return true;
-    if (history[index].object.get("postgres") != null) return false;
+    if (findRun(history, run_id)) |index| {
+        if (history[index].object.get("postgres") != null) return false;
+    }
     for (state.checked_attempts orelse &.{}) |checked| {
         if (checked.run_id == workflow_run.id) return workflow_run.run_attempt > checked.run_attempt;
     }
     return true;
 }
 
-/// Remembers the checked attempt of a recorded run, replacing an older one.
-fn rememberAttempt(ctx: Ctx, state: *State, workflow_run: WorkflowRun) !void {
-    std.log.info("benchmark run {d} attempt {d} adds nothing to its entry", .{ workflow_run.id, workflow_run.run_attempt });
-    if (ctx.config.check_only) return;
-    state.checked_attempts = try appendAttempt(ctx.allocator, state.checked_attempts orelse &.{}, .{
+/// Remembers this attempt as settled, replacing an older one of the run.
+fn settleAttempt(backend: anytype, state: *State, workflow_run: WorkflowRun) !void {
+    state.checked_attempts = try appendAttempt(backend.allocator, state.checked_attempts orelse &.{}, .{
         .run_id = workflow_run.id,
         .run_attempt = workflow_run.run_attempt,
     });
-    try saveState(ctx.allocator, ctx.io, ctx.config.state_path, state.*);
+    try backend.save(state.*);
 }
 
 /// `attempts` without `checked.run_id`, plus `checked`, keeping the newest
-/// `refused_runs_kept`.
+/// `attempts_kept`.
 fn appendAttempt(allocator: Allocator, attempts: []const CheckedAttempt, checked: CheckedAttempt) ![]const CheckedAttempt {
     var kept: std.ArrayList(CheckedAttempt) = .empty;
     errdefer kept.deinit(allocator);
@@ -774,33 +891,15 @@ fn appendAttempt(allocator: Allocator, attempts: []const CheckedAttempt, checked
     }
     try kept.append(allocator, checked);
     const items = kept.items;
-    return items[items.len -| refused_runs_kept..];
-}
-
-fn isRefused(state: State, run_id: i64) bool {
-    for (state.refused_run_ids orelse &.{}) |id| {
-        if (id == run_id) return true;
-    }
-    return false;
-}
-
-/// Remembers a refused run so it is never downloaded again.
-fn refuseRun(ctx: Ctx, state: *State, run_id: i64) !void {
-    if (ctx.config.check_only) return;
-    state.refused_run_ids = try appendRefused(ctx.allocator, state.refused_run_ids orelse &.{}, run_id);
-    try saveState(ctx.allocator, ctx.io, ctx.config.state_path, state.*);
-}
-
-/// `ids` plus `run_id`, keeping the newest `refused_runs_kept`.
-fn appendRefused(allocator: Allocator, ids: []const i64, run_id: i64) ![]const i64 {
-    const kept = ids[ids.len -| (refused_runs_kept - 1)..];
-    return mem.concat(allocator, i64, &.{ kept, &.{run_id} });
+    return items[items.len -| attempts_kept..];
 }
 
 /// Errors that mean the run's results are bad, not that fetching failed.
 fn isRefusal(err: anyerror) bool {
     return switch (err) {
         error.ResultsLogTooLarge,
+        error.ResultsLogGone,
+        error.ResultsTimestampOutsideRun,
         error.ResultsMissing,
         error.ResultsAmbiguous,
         error.ResultsBadBase64,
@@ -834,6 +933,8 @@ fn fetchResults(ctx: Ctx, workflow_run: WorkflowRun) !?std.json.Value {
     const log_url = try allocator.print(orchengine_api_url ++ "/actions/jobs/{d}/logs", .{job_id});
     const log = githubDownload(allocator, ctx.client, token, log_url, log_bytes_max) catch |err| switch (err) {
         error.ResponseTooLarge => return error.ResultsLogTooLarge,
+        // Expired or deleted: final for this attempt.
+        error.DownloadGone => return error.ResultsLogGone,
         else => return err,
     };
     const bytes = try extractResults(allocator, log);
@@ -841,7 +942,7 @@ fn fetchResults(ctx: Ctx, workflow_run: WorkflowRun) !?std.json.Value {
         error.OutOfMemory => return err,
         else => return error.ResultsInvalidJson,
     };
-    try validateResults(allocator, value, workflow_run.head_sha);
+    try validateResults(allocator, value, workflow_run);
     return value;
 }
 
@@ -907,10 +1008,12 @@ fn isIsoUtcTimestamp(text: []const u8) bool {
 ///     printable ASCII characters with none of < > " ' ` & \;
 ///   * `benchmarks`: at most `benchmarks_max` objects, each with string
 ///     `name` and `unit` and a finite number `value`;
-///   * `timestamp`: ISO-8601 UTC (`isIsoUtcTimestamp`);
+///   * `timestamp`: ISO-8601 UTC (`isIsoUtcTimestamp`), within the run's
+///     `created_at` and `updated_at`, give or take `run_timestamp_slack_sec`:
+///     it becomes the summaries' cursor, so a future one would silence them;
 ///   * `commit`: 7-40 lowercase hex characters starting the run's head sha;
 ///   * `runner` and `zig_version`, which the summaries read: strings.
-fn validateResults(allocator: Allocator, root: std.json.Value, head_sha: []const u8) !void {
+fn validateResults(allocator: Allocator, root: std.json.Value, workflow_run: WorkflowRun) !void {
     if (root != .object) return error.ResultsNotObject;
     try validateTree(allocator, root);
     const object = root.object;
@@ -926,17 +1029,35 @@ fn validateResults(allocator: Allocator, root: std.json.Value, head_sha: []const
 
     const timestamp = stringField(object, "timestamp") orelse return error.ResultsBadTimestamp;
     if (!isIsoUtcTimestamp(timestamp)) return error.ResultsBadTimestamp;
+    const timestamp_sec = parseTimestampSec(timestamp) orelse return error.ResultsBadTimestamp;
+    const created_sec = parseTimestampSec(workflow_run.created_at) orelse return error.ResultsTimestampOutsideRun;
+    const updated_sec = parseTimestampSec(workflow_run.updated_at) orelse return error.ResultsTimestampOutsideRun;
+    if (timestamp_sec < created_sec - run_timestamp_slack_sec or timestamp_sec > updated_sec + run_timestamp_slack_sec)
+        return error.ResultsTimestampOutsideRun;
 
     const commit = stringField(object, "commit") orelse return error.ResultsBadCommit;
     if (commit.len < 7 or commit.len > 40) return error.ResultsBadCommit;
     for (commit) |char| {
         if (!std.ascii.isDigit(char) and (char < 'a' or char > 'f')) return error.ResultsBadCommit;
     }
-    if (!mem.startsWith(u8, head_sha, commit)) return error.ResultsCommitNotInRun;
+    if (!mem.startsWith(u8, workflow_run.head_sha, commit)) return error.ResultsCommitNotInRun;
 
     for ([_][]const u8{ "runner", "zig_version" }) |name| {
         const value = object.get(name) orelse continue;
         if (value != .string) return error.ResultsBadField;
+    }
+}
+
+/// The injection rules of `validateResults` that every history entry must
+/// pass before the dashboard is uploaded: depth and strings. Older entries
+/// may lack the fields new results need, so those are not required here.
+fn validateHistoryEntries(allocator: Allocator, entries: []const std.json.Value) !void {
+    for (entries, 0..) |entry, index| {
+        validateTree(allocator, entry) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            std.log.warn("history entry {d} fails the dashboard rules: {t}", .{ index, err });
+            return error.HistoryUnsafe;
+        };
     }
 }
 
@@ -1020,22 +1141,12 @@ fn findRun(history: []const std.json.Value, run_id: []const u8) ?usize {
     return null;
 }
 
-/// Whether `recordRun` could still change the history for this run.
-fn needsRecord(history: []const std.json.Value, run_id: []const u8) bool {
-    const index = findRun(history, run_id) orelse return true;
-    return history[index].object.get("postgres") == null;
-}
-
 /// The results plus `run_id` and `workflow_run_url`, both from the API.
 fn buildEntry(allocator: Allocator, results: std.json.Value, workflow_run: WorkflowRun, run_id: []const u8) !std.json.Value {
     if (results != .object) return error.ResultsNotObject;
     var object = results.object;
     try object.put(allocator, "run_id", .{ .string = run_id });
-    const url = if (workflow_run.html_url.len > 0)
-        workflow_run.html_url
-    else
-        try allocator.print("https://github.com/thalamihq/orchengine/actions/runs/{d}", .{workflow_run.id});
-    try object.put(allocator, "workflow_run_url", .{ .string = url });
+    try object.put(allocator, "workflow_run_url", .{ .string = try runUrl(allocator, workflow_run) });
     return .{ .object = object };
 }
 
@@ -1358,7 +1469,8 @@ fn httpRequest(
 /// GETs a GitHub API URL that answers with a redirect to a storage host
 /// (job logs), then fetches that location without the Authorization header:
 /// the token is never sent anywhere but the API. The location must keep the
-/// API URL's scheme. Each body is capped at `body_max`.
+/// API URL's scheme. Each body is capped at `body_max`. A 404 or 410 from
+/// either is `error.DownloadGone`.
 fn githubDownload(allocator: Allocator, client: *std.http.Client, token: []const u8, url: []const u8, body_max: usize) ![]const u8 {
     if (token.len == 0) return error.MissingGithubToken;
     const authorization = try mem.concat(allocator, u8, &.{ "Bearer ", token });
@@ -1369,6 +1481,7 @@ fn githubDownload(allocator: Allocator, client: *std.http.Client, token: []const
         .{ .name = "User-Agent", .value = "benchmark-worker" },
     };
     const first = try httpRequest(allocator, client, .GET, url, &api_headers, null, body_max);
+    if (first.status == 404 or first.status == 410) return error.DownloadGone;
     const location = first.location orelse {
         if (first.status >= 200 and first.status < 300) return first.body;
         std.log.warn("GitHub GET failed with HTTP status {d}", .{first.status});
@@ -1379,6 +1492,7 @@ fn githubDownload(allocator: Allocator, client: *std.http.Client, token: []const
     if (to.host == null or !std.ascii.eqlIgnoreCase(from.scheme, to.scheme)) return error.UnsafeRedirect;
     const storage_headers = [_]std.http.Header{.{ .name = "User-Agent", .value = "benchmark-worker" }};
     const second = try httpRequest(allocator, client, .GET, location, &storage_headers, null, body_max);
+    if (second.status == 404 or second.status == 410) return error.DownloadGone;
     if (second.status < 200 or second.status >= 300) {
         std.log.warn("download from the redirect target failed with HTTP status {d}", .{second.status});
         return error.DownloadHttpStatus;
@@ -1602,7 +1716,7 @@ test "state is missing-null, atomically saved, and corrupt state fails closed" {
     // The on-disk shape is the cursor plus the missing-report, failed-run,
     // refused-run and dashboard markers (null until checkpointed).
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024));
-    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null,\"refused_run_ids\":null,\"checked_attempts\":null,\"dashboard_history_sha\":null,\"dashboard_index_sha\":null}", raw);
+    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null,\"checked_attempts\":null,\"dashboard_history_sha\":null,\"dashboard_index_sha\":null,\"publish_failing\":false}", raw);
 
     // The temp file was renamed into place, not left behind.
     const tmp_path = try alloc.print("{s}.tmp", .{path});
@@ -2082,6 +2196,8 @@ const candidate_run = WorkflowRun{
     .status = "completed",
     .conclusion = "success",
     .head_sha = "c5c65f46aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    .created_at = "2026-12-18T04:30:00Z",
+    .updated_at = "2026-12-18T05:20:00Z",
     .html_url = "https://github.com/thalamihq/orchengine/actions/runs/100",
     .event = "schedule",
     .head_branch = "main",
@@ -2141,7 +2257,7 @@ fn expectResults(expected: anyerror!void, text: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const value = try parseResultsForTest(arena.allocator(), text);
-    try testing.expectEqual(expected, validateResults(arena.allocator(), value, candidate_run.head_sha));
+    try testing.expectEqual(expected, validateResults(arena.allocator(), value, candidate_run));
 }
 
 test "validateResults accepts well-formed results" {
@@ -2318,6 +2434,15 @@ const fixture_new_run = @embedFile("testdata/benchmark-history/new-run.json");
 const fixture_gained = @embedFile("testdata/benchmark-history/gained.json");
 const fixture_python_sample = @embedFile("testdata/benchmark-history/python-sample.json");
 
+/// `shouldCheckRun` for run `id`, first attempt, nothing settled.
+fn checksRun(history: []const std.json.Value, id: i64) bool {
+    var workflow_run = candidate_run;
+    workflow_run.id = id;
+    var buffer: [24]u8 = undefined;
+    const run_id = mem.print(&buffer, "{d}", .{id}) catch return false;
+    return shouldCheckRun(history, .{ .last_timestamp = "" }, workflow_run, run_id);
+}
+
 /// `latest` with `run_id`, as the JS `recordRun` built its entry.
 fn fixtureEntry(allocator: Allocator, latest: []const u8, run_id: []const u8) !std.json.Value {
     var value = try parseResultsForTest(allocator, latest);
@@ -2353,7 +2478,7 @@ test "record: a new run is appended and the earlier bytes do not change" {
     defer arena.deinit();
     const alloc = arena.allocator();
     var history = try parseHistoryDocument(alloc, fixture_baseline);
-    try testing.expect(needsRecord(history.items, "333"));
+    try testing.expect(checksRun(history.items, 333));
     try testing.expect(try recordRun(&history, try fixtureEntry(alloc, fixture_latest, "333"), "333"));
     try testing.expectEqualStrings(fixture_new_run, try pythonJsonAlloc(alloc, .{ .array = history }));
 }
@@ -2364,7 +2489,7 @@ test "record: the same run that already has Postgres numbers is unchanged" {
     const alloc = arena.allocator();
     var history = try parseHistoryDocument(alloc, fixture_baseline);
     // Run 222 already has postgres; this run's results carry it too.
-    try testing.expect(!needsRecord(history.items, "222"));
+    try testing.expect(!checksRun(history.items, 222));
     try testing.expect(!try recordRun(&history, try fixtureEntry(alloc, fixture_latest, "222"), "222"));
     try testing.expectEqualStrings(fixture_baseline, try pythonJsonAlloc(alloc, .{ .array = history }));
 }
@@ -2374,7 +2499,7 @@ test "record: the same run without Postgres numbers, but with them now, gains th
     defer arena.deinit();
     const alloc = arena.allocator();
     var history = try parseHistoryDocument(alloc, fixture_baseline);
-    try testing.expect(needsRecord(history.items, "111"));
+    try testing.expect(checksRun(history.items, 111));
     try testing.expect(try recordRun(&history, try fixtureEntry(alloc, fixture_latest, "111"), "111"));
     try testing.expectEqual(@as(usize, 2), history.items.len);
     try testing.expectEqualStrings("111", history.items[0].object.get("run_id").?.string);
@@ -2404,7 +2529,7 @@ test "record: a numeric run_id in the history still matches" {
     defer arena.deinit();
     const history = try parseHistoryDocument(arena.allocator(), "[{\"run_id\": 444, \"postgres\": {}}]");
     try testing.expectEqual(@as(?usize, 0), findRun(history.items, "444"));
-    try testing.expect(!needsRecord(history.items, "444"));
+    try testing.expect(!checksRun(history.items, 444));
 }
 
 test "buildEntry stamps run_id and workflow_run_url from the API over the results' own" {
@@ -2434,28 +2559,17 @@ test "dashboardNeedsUpload until the published pair matches the current blobs" {
     try testing.expect(dashboardNeedsUpload(published, "h1", "i2"));
 }
 
-test "refused runs are remembered, newest kept" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var state = State{ .last_timestamp = "" };
-    try testing.expect(!isRefused(state, 7));
-    var ids: []const i64 = &.{};
-    for (1..refused_runs_kept + 6) |id| ids = try appendRefused(alloc, ids, @intCast(id));
-    try testing.expectEqual(@as(usize, refused_runs_kept), ids.len);
-    try testing.expectEqual(@as(i64, 6), ids[0]);
-    try testing.expectEqual(@as(i64, refused_runs_kept + 5), ids[ids.len - 1]);
-    state.refused_run_ids = ids;
-    try testing.expect(isRefused(state, refused_runs_kept + 5));
-    try testing.expect(!isRefused(state, 5));
-}
-
 test "parseState reads older files with the new markers as null and round-trips them" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     const old = try parseState(alloc, "{\"last_timestamp\":\"2026-12-09T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":49154435962}");
-    try testing.expect(old.value.refused_run_ids == null);
+    try testing.expect(old.value.checked_attempts == null);
+    try testing.expect(!old.value.publish_failing);
+    // Plain refused ids from before refusals were per attempt are dropped:
+    // such a run is checked once more and refused again if still bad.
+    const refused = try parseState(alloc, "{\"last_timestamp\":\"t\",\"refused_run_ids\":[1,2]}");
+    try testing.expect(refused.value.checked_attempts == null);
     try testing.expect(old.value.dashboard_history_sha == null);
     try testing.expect(old.value.dashboard_index_sha == null);
     try testing.expectEqual(@as(i64, 49154435962), old.value.last_failed_run_id.?);
@@ -2463,9 +2577,9 @@ test "parseState reads older files with the new markers as null and round-trips 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try alloc.print(".zig-cache/tmp/{s}/state.json", .{&tmp.sub_path});
-    try saveState(alloc, testing.io, path, .{ .last_timestamp = "t", .refused_run_ids = &.{ 1, 2 }, .dashboard_history_sha = "h", .dashboard_index_sha = "i" });
+    try saveState(alloc, testing.io, path, .{ .last_timestamp = "t", .dashboard_history_sha = "h", .dashboard_index_sha = "i", .publish_failing = true });
     const loaded = (try loadState(alloc, testing.io, path)).?;
-    try testing.expectEqualSlices(i64, &.{ 1, 2 }, loaded.refused_run_ids.?);
+    try testing.expect(loaded.publish_failing);
     try testing.expectEqualStrings("h", loaded.dashboard_history_sha.?);
     try testing.expectEqualStrings("i", loaded.dashboard_index_sha.?);
 }
@@ -2545,13 +2659,14 @@ test "shouldCheckRun re-checks a run recorded without postgres only after a re-r
     var workflow_run = candidate_run;
     var state = State{ .last_timestamp = "" };
 
-    // Not in the history: always checked until recorded or refused.
+    // Not in the history: checked until recorded or this attempt refused.
     workflow_run.id = 333;
     try testing.expect(shouldCheckRun(history.items, state, workflow_run, "333"));
-    state.checked_attempts = &.{.{ .run_id = 333, .run_attempt = 5 }};
-    try testing.expect(shouldCheckRun(history.items, state, workflow_run, "333"));
-    state.refused_run_ids = &.{333};
+    state.checked_attempts = &.{.{ .run_id = 333, .run_attempt = 1 }};
     try testing.expect(!shouldCheckRun(history.items, state, workflow_run, "333"));
+    workflow_run.run_attempt = 2;
+    try testing.expect(shouldCheckRun(history.items, state, workflow_run, "333"));
+    workflow_run.run_attempt = 1;
 
     // Recorded with postgres: never.
     workflow_run.id = 222;
@@ -2578,8 +2693,8 @@ test "appendAttempt replaces the run's older attempt and keeps the newest entrie
     attempts = try appendAttempt(alloc, attempts, .{ .run_id = 2, .run_attempt = 1 });
     attempts = try appendAttempt(alloc, attempts, .{ .run_id = 1, .run_attempt = 2 });
     try testing.expectEqualSlices(CheckedAttempt, &.{ .{ .run_id = 2, .run_attempt = 1 }, .{ .run_id = 1, .run_attempt = 2 } }, attempts);
-    for (10..10 + refused_runs_kept) |id| attempts = try appendAttempt(alloc, attempts, .{ .run_id = @intCast(id), .run_attempt = 1 });
-    try testing.expectEqual(@as(usize, refused_runs_kept), attempts.len);
+    for (10..10 + attempts_kept) |id| attempts = try appendAttempt(alloc, attempts, .{ .run_id = @intCast(id), .run_attempt = 1 });
+    try testing.expectEqual(@as(usize, attempts_kept), attempts.len);
     try testing.expectEqual(@as(i64, 10), attempts[0].run_id);
 }
 
@@ -2599,4 +2714,248 @@ test "parseWorkflowRuns reads run_attempt, 1 when absent, and state round-trips 
     try testing.expectEqualSlices(CheckedAttempt, &.{.{ .run_id = 7, .run_attempt = 3 }}, loaded.checked_attempts.?);
     // Older files have no such field.
     try testing.expect((try parseState(alloc, "{\"last_timestamp\":\"t\"}")).value.checked_attempts == null);
+}
+
+test "validateResults: timestamp lies within the run, give or take 5 minutes" {
+    // candidate_run: created 04:30:00, updated 05:20:00.
+    const cases = [_]struct { timestamp: []const u8, expected: anyerror!void }{
+        .{ .timestamp = "2026-12-18T04:25:00Z", .expected = {} },
+        .{ .timestamp = "2026-12-18T04:24:59.999Z", .expected = error.ResultsTimestampOutsideRun },
+        .{ .timestamp = "2026-12-18T05:25:00Z", .expected = {} },
+        .{ .timestamp = "2026-12-18T05:25:01Z", .expected = error.ResultsTimestampOutsideRun },
+        // A CI-chosen future timestamp would become the summaries' cursor.
+        .{ .timestamp = "2099-01-01T00:00:00Z", .expected = error.ResultsTimestampOutsideRun },
+    };
+    for (cases) |case| {
+        const text = try testing.allocator.print("{{\"benchmarks\":[],\"commit\":\"c5c65f46\",\"timestamp\":\"{s}\"}}", .{case.timestamp});
+        defer testing.allocator.free(text);
+        try expectResults(case.expected, text);
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const value = try parseResultsForTest(arena.allocator(), valid_results);
+    var no_times = candidate_run;
+    no_times.updated_at = "";
+    try testing.expectError(error.ResultsTimestampOutsideRun, validateResults(arena.allocator(), value, no_times));
+}
+
+test "validateHistoryEntries applies the injection rules to every entry" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Old entries without the fields new results need still pass.
+    const old = try parseHistoryDocument(alloc, "[{\"timestamp\":\"2026-12-01T00:00:00Z\"},{\"commit\":\"abc\",\"benchmarks\":[]}]");
+    try validateHistoryEntries(alloc, old.items);
+    // The fixture has non-ASCII text, which the dashboard rules refuse.
+    const baseline = try parseHistoryDocument(alloc, fixture_baseline);
+    try testing.expectError(error.HistoryUnsafe, validateHistoryEntries(alloc, baseline.items));
+    const markup = try parseHistoryDocument(alloc, "[{\"a\":\"ok\"},{\"runner\":\"<script>\"}]");
+    try testing.expectError(error.HistoryUnsafe, validateHistoryEntries(alloc, markup.items));
+    const deep = try parseHistoryDocument(alloc, "[{\"x\":[[[[[[]]]]]]}]");
+    try testing.expectError(error.HistoryUnsafe, validateHistoryEntries(alloc, deep.items));
+}
+
+test "githubDownload reports a gone log (404 or 410) as DownloadGone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testing.io;
+    for ([_][]const u8{ "404 Not Found", "410 Gone" }) |status| {
+        var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        const server = try addr.listen(io, .{});
+        const port = server.socket.address.getPort();
+        var mock: MockGithubServer = .{ .server = server, .response = try alloc.print("HTTP/1.1 {s}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", .{status}) };
+        defer mock.server.deinit(io);
+        var thread = try std.Thread.spawn(.{}, mockGithubServe, .{&mock});
+        var client: std.http.Client = .{ .allocator = alloc, .io = io };
+        defer client.deinit();
+        const result = githubDownload(alloc, &client, "t", try alloc.print("http://127.0.0.1:{d}/logs", .{port}), 1024);
+        thread.join();
+        try testing.expectError(error.DownloadGone, result);
+    }
+    try testing.expect(isRefusal(error.ResultsLogGone));
+}
+
+/// `tick` I/O without a network: runs, history, results per run id, commits,
+/// uploads, notices, saves and summaries are all in memory.
+const FakeBackend = struct {
+    allocator: Allocator,
+    runs: []const WorkflowRun,
+    history_bytes: []const u8,
+    /// What `downloadResults` gives per run id: results JSON or an error.
+    outcomes: []const struct { run_id: i64, results: anyerror![]const u8 },
+    commit_error: ?anyerror = null,
+    downloads: std.ArrayList(i64) = .empty,
+    commits: usize = 0,
+    uploads: usize = 0,
+    history_fetches: usize = 0,
+    notices: std.ArrayList([]const u8) = .empty,
+    saves: usize = 0,
+    summarized: ?[]const u8 = null,
+
+    fn listRuns(self: *FakeBackend) ![]const WorkflowRun {
+        return self.runs;
+    }
+
+    fn fetchHistory(self: *FakeBackend) !Blob {
+        self.history_fetches += 1;
+        return .{ .sha = "sha-0", .bytes = self.history_bytes };
+    }
+
+    fn downloadResults(self: *FakeBackend, workflow_run: WorkflowRun) !?std.json.Value {
+        try self.downloads.append(self.allocator, workflow_run.id);
+        for (self.outcomes) |outcome| {
+            if (outcome.run_id != workflow_run.id) continue;
+            const value = try parseResultsForTest(self.allocator, try outcome.results);
+            try validateResults(self.allocator, value, workflow_run);
+            return value;
+        }
+        return null;
+    }
+
+    fn commit(self: *FakeBackend, bytes: []const u8, sha: []const u8, run_id: i64) ![]const u8 {
+        _ = .{ bytes, sha, run_id };
+        self.commits += 1;
+        if (self.commit_error) |err| return err;
+        return self.allocator.print("sha-{d}", .{self.commits});
+    }
+
+    fn uploadDashboard(self: *FakeBackend, history: Blob, state: *State) !void {
+        _ = .{ history, state };
+        self.uploads += 1;
+    }
+
+    fn notify(self: *FakeBackend, text: []const u8) !void {
+        try self.notices.append(self.allocator, try self.allocator.dupe(u8, text));
+    }
+
+    fn save(self: *FakeBackend, state: State) !void {
+        _ = state;
+        self.saves += 1;
+    }
+
+    fn summarize(self: *FakeBackend, history_bytes: []const u8, workflow_runs: []const WorkflowRun, state: *State) !void {
+        _ = .{ workflow_runs, state };
+        self.summarized = history_bytes;
+    }
+};
+
+/// A history that passes the dashboard rules: run 111 without postgres.
+const fake_history =
+    \\[
+    \\  {
+    \\    "timestamp": "2026-12-17T05:00:00.000Z",
+    \\    "commit": "aaaa1111",
+    \\    "benchmarks": [],
+    \\    "run_id": "111"
+    \\  }
+    \\]
+    \\
+;
+const fake_results = "{\"timestamp\":\"2026-12-18T05:00:00.000Z\",\"commit\":\"c5c65f46\",\"runner\":\"linux-x64\",\"benchmarks\":[{\"name\":\"a\",\"unit\":\"ms\",\"value\":1}]}";
+
+fn fakeRun(id: i64, attempt: i64) WorkflowRun {
+    var workflow_run = candidate_run;
+    workflow_run.id = id;
+    workflow_run.run_attempt = attempt;
+    return workflow_run;
+}
+
+test "tick: a refused attempt is remembered, announced once, and checked again after a re-run" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var state = State{ .last_timestamp = "" };
+    // Commit not in the run: refused.
+    var runs = [_]WorkflowRun{fakeRun(333, 1)};
+    var fake: FakeBackend = .{ .allocator = alloc, .runs = &runs, .history_bytes = fake_history, .outcomes = &.{
+        .{ .run_id = 333, .results = "{\"timestamp\":\"2026-12-18T05:00:00Z\",\"commit\":\"0123456\",\"benchmarks\":[]}" },
+    } };
+    // A refusal is the run's fault, not a publishing failure.
+    try tick(&fake, &state);
+    try testing.expectEqualSlices(i64, &.{333}, fake.downloads.items);
+    try testing.expectEqualSlices(CheckedAttempt, &.{.{ .run_id = 333, .run_attempt = 1 }}, state.checked_attempts.?);
+    try testing.expectEqual(@as(usize, 1), fake.notices.items.len);
+    try testing.expectEqualStrings("**Benchmark results refused** · [run 333](https://github.com/thalamihq/orchengine/actions/runs/100) attempt 1 · `ResultsCommitNotInRun`", fake.notices.items[0]);
+    try testing.expect(!state.publish_failing);
+    try testing.expectEqual(@as(usize, 0), fake.commits);
+    try testing.expectEqual(@as(usize, 1), fake.uploads);
+
+    // Next tick: the same attempt is neither downloaded nor announced again.
+    try tick(&fake, &state);
+    try testing.expectEqual(@as(usize, 1), fake.downloads.items.len);
+    try testing.expectEqual(@as(usize, 1), fake.notices.items.len);
+
+    // A re-run is checked again; a gone log is final for its attempt too.
+    runs[0].run_attempt = 2;
+    fake.outcomes = &.{.{ .run_id = 333, .results = error.ResultsLogGone }};
+    try tick(&fake, &state);
+    try testing.expectEqualSlices(i64, &.{ 333, 333 }, fake.downloads.items);
+    try testing.expectEqualSlices(CheckedAttempt, &.{.{ .run_id = 333, .run_attempt = 2 }}, state.checked_attempts.?);
+    try testing.expectEqual(@as(usize, 2), fake.notices.items.len);
+    try testing.expect(mem.endsWith(u8, fake.notices.items[1], "attempt 2 · `ResultsLogGone`"));
+}
+
+test "tick: a conflict skips the rest of publishing, still posts the summaries, and fails once per episode" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var state = State{ .last_timestamp = "" };
+    const runs = [_]WorkflowRun{ fakeRun(333, 1), fakeRun(334, 1) };
+    var fake: FakeBackend = .{ .allocator = alloc, .runs = &runs, .history_bytes = fake_history, .commit_error = error.HistoryConflict, .outcomes = &.{
+        .{ .run_id = 333, .results = fake_results },
+        .{ .run_id = 334, .results = fake_results },
+    } };
+    try testing.expectError(error.HistoryConflict, tick(&fake, &state));
+    // Run 334 and the dashboard waited; the summaries ran on a fresh history.
+    try testing.expectEqualSlices(i64, &.{333}, fake.downloads.items);
+    try testing.expectEqual(@as(usize, 0), fake.uploads);
+    try testing.expectEqual(@as(usize, 2), fake.history_fetches);
+    try testing.expectEqualStrings(fake_history, fake.summarized.?);
+    try testing.expectEqual(@as(usize, 1), fake.notices.items.len);
+    try testing.expect(mem.find(u8, fake.notices.items[0], "HistoryConflict") != null);
+    try testing.expect(state.publish_failing);
+
+    // Still failing: no second message in the same episode.
+    try testing.expectError(error.HistoryConflict, tick(&fake, &state));
+    try testing.expectEqual(@as(usize, 1), fake.notices.items.len);
+
+    // The next good tick ends the episode.
+    fake.commit_error = null;
+    try tick(&fake, &state);
+    try testing.expect(!state.publish_failing);
+    try testing.expectEqual(@as(usize, 1), fake.notices.items.len);
+    try testing.expect(mem.find(u8, fake.summarized.?, "\"run_id\": \"334\"") != null);
+}
+
+test "tick: an error on one run blocks neither the next run nor the dashboard" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var state = State{ .last_timestamp = "" };
+    const runs = [_]WorkflowRun{ fakeRun(333, 1), fakeRun(334, 1) };
+    var fake: FakeBackend = .{ .allocator = alloc, .runs = &runs, .history_bytes = fake_history, .outcomes = &.{
+        .{ .run_id = 333, .results = error.ConnectionResetByPeer },
+        .{ .run_id = 334, .results = fake_results },
+    } };
+    try testing.expectError(error.ConnectionResetByPeer, tick(&fake, &state));
+    try testing.expectEqualSlices(i64, &.{ 333, 334 }, fake.downloads.items);
+    try testing.expectEqual(@as(usize, 1), fake.commits);
+    try testing.expectEqual(@as(usize, 1), fake.uploads);
+    try testing.expect(mem.find(u8, fake.summarized.?, "\"run_id\": \"334\"") != null);
+    // A transient error settles nothing: run 333 is tried again next tick.
+    try testing.expect(state.checked_attempts == null);
+    try testing.expect(state.publish_failing);
+}
+
+test "tick: a history entry that fails the dashboard rules stops the upload, not the summaries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var state = State{ .last_timestamp = "" };
+    var fake: FakeBackend = .{ .allocator = alloc, .runs = &.{}, .history_bytes = fixture_baseline, .outcomes = &.{} };
+    try testing.expectError(error.HistoryUnsafe, tick(&fake, &state));
+    try testing.expectEqual(@as(usize, 0), fake.uploads);
+    try testing.expectEqualStrings(fixture_baseline, fake.summarized.?);
+    try testing.expectEqual(@as(usize, 1), fake.notices.items.len);
 }
