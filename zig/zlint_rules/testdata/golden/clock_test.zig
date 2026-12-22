@@ -10,3 +10,7 @@ test "real clock" {
     try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     try sleepHelper(std.testing.io);
 }
+
+test "clock helper" {
+    _ = history.nowMs(std.testing.io);
+}

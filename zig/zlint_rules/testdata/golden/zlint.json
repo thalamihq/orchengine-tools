@@ -9,6 +9,6 @@
     "forbid-casts": ["error", { "allow_tests": false }],
     "mutual-type-cycles": "error",
     "uncalled-private-function": "error",
-    "no-real-clock-in-tests": "error"
+    "no-real-clock-in-tests": ["error", { "clock_helpers": ["history.nowMs"] }]
   }
 }

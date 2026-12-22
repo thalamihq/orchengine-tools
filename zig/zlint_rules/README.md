@@ -20,10 +20,11 @@ compatibility fork. Custom rules and project policy live here.
 - `forbid_casts.zig`
 - `mutual_type_cycles.zig`
 - `no_test_arena.zig`
-- `no_real_clock_in_tests.zig` — real clock reads and sleeps in `test` blocks
-  and `*_test.zig` helpers. The rule recognises fake clocks by `fake`, `mock`,
+- `no_real_clock_in_tests.zig` — real clock reads and sleeps in `test` blocks,
+  in `*_test.zig` files, and in any call that uses `std.testing.io`. The rule recognises fake clocks by `fake`, `mock`,
   or `stub` in names and types, and treats `std.Io.failing` as a no-op.
   It cannot infer the implementation of an arbitrary `std.Io`.
+  See [Clock helpers](#clock-helpers) for functions that wrap the clock.
 - `uncalled_private_function.zig`
 - `prefer_unmanaged.zig`
 - `prefer_std_alias.zig` — canonical aliases for `std.testing`, `std.log`, and
@@ -96,6 +97,22 @@ earliest match.
 `max_lines` (default `10`) is the most non-blank lines the leading `//!` module
 doc may have. Bare `//!` separator lines and plain `//` header comments do not
 count. The diagnostic points at the first line over the limit.
+
+## Clock helpers
+
+`no-real-clock-in-tests` knows the clock calls of `std`. Name the functions of
+your project that wrap them in `clock_helpers`:
+
+```json
+"no-real-clock-in-tests": ["error", { "clock_helpers": ["nowMs", "clock.awakeNs"] }]
+```
+
+An entry is a function name, optionally with its owners: `nowMs` matches
+`history.nowMs`, and `clock.awakeNs` matches `runtime.clock.awakeNs` but not
+`recorder.awakeNs`. Local `const` aliases are followed. A call is reported when
+it is given an `io` and nothing in it looks like a fake, so
+`awakeNs(io, null)` is reported and `awakeNs(io, .{ .clock = &fake })` is not.
+Helpers that take no `io` argument are never reported.
 
 ## Path options
 
