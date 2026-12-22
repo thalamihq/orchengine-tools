@@ -21,6 +21,13 @@ const repo = "https://github.com/thalamihq/orchengine";
 const reportKey = /^dependencyReport\/pr-([1-9][0-9]{0,9})\/([0-9a-f]{40})\/report\.html$/;
 /** 1000 objects a page; more than 14 days of reports. */
 const maxPages = 20;
+/**
+ * The dashboard's inline script may fetch only from this origin and load nothing
+ * else, which limits what a bad `index.html` could do.
+ */
+const dashboardPolicy =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; " +
+  "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const benchmarkDay = /^\/benchmarks\/(?:days\/)?[0-9]{4}-[0-9]{2}-[0-9]{2}\/?$/;
 
 export default {
@@ -33,7 +40,7 @@ export default {
     const path = url.pathname;
     if (path === "/benchmarks") return Response.redirect(`${url.origin}/benchmarks/`, 301);
     if (path === "/benchmarks/" || benchmarkDay.test(path)) {
-      return object(env.REPORTS, "benchmarks/index.html", request);
+      return object(env.REPORTS, "benchmarks/index.html", request, dashboardPolicy);
     }
     if (path === "/benchmarks/data/history.json") return object(env.REPORTS, "benchmarks/data/history.json", request);
     if (path === "/dependencyReport" || /^\/dependencyReport\/pr-[0-9]+$/.test(path)) {
@@ -109,7 +116,7 @@ async function commits(bucket, number) {
   };
 }
 
-async function object(bucket, key, request) {
+async function object(bucket, key, request, policy) {
   const found =
     request.method === "HEAD" ? await bucket.head(key) : await bucket.get(key, { onlyIf: request.headers });
   if (!found) return notFound();
@@ -118,6 +125,7 @@ async function object(bucket, key, request) {
   headers.set("ETag", found.httpEtag);
   headers.set("Cache-Control", "private, no-cache");
   headers.set("X-Content-Type-Options", "nosniff");
+  if (policy) headers.set("Content-Security-Policy", policy);
   if (request.method === "HEAD") {
     headers.set("Content-Length", String(found.size));
     return new Response(null, { headers });

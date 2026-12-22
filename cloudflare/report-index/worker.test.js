@@ -150,6 +150,7 @@ describe("report index", () => {
     for (const path of ["/benchmarks/", "/benchmarks/2026-12-22", "/benchmarks/2026-12-22/", "/benchmarks/days/2026-12-22"]) {
       const response = await get(path);
       expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Security-Policy")).toContain("connect-src 'self'");
       expect(await response.text()).toBe("<html>b</html>");
     }
     const history = await get("/benchmarks/data/history.json");
