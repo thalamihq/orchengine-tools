@@ -29,7 +29,8 @@
 //! the Authorization header, so the token never leaves api.github.com.
 //!
 //! State (`{"last_timestamp", "last_missing_report_for", "last_failed_run_id",
-//! "refused_run_ids", "dashboard_history_sha", "dashboard_index_sha"}`; the
+//! "refused_run_ids", "checked_attempts", "dashboard_history_sha",
+//! "dashboard_index_sha"}`; the
 //! markers are null until checkpointed, and older files without them parse
 //! as null):
 //!   * No cursor: bootstrap at the latest entry, post no summaries. The
@@ -147,6 +148,8 @@ const WorkflowRun = struct {
     head_sha: []const u8 = "",
     created_at: []const u8 = "",
     html_url: []const u8 = "",
+    /// 1 for the first attempt; a re-run raises it.
+    run_attempt: i64 = 1,
     event: []const u8 = "",
     head_branch: ?[]const u8 = null,
     head_repository: ?struct { full_name: []const u8 = "" } = null,
@@ -162,6 +165,11 @@ const Blob = struct {
     bytes: []const u8,
 };
 
+const CheckedAttempt = struct {
+    run_id: i64,
+    run_attempt: i64,
+};
+
 const State = struct {
     last_timestamp: []const u8,
     /// Latest entry a missing-benchmark report was already posted for
@@ -173,6 +181,10 @@ const State = struct {
     /// Runs whose results were refused, newest last, at most
     /// `refused_runs_kept`; never tried again.
     refused_run_ids: ?[]const i64 = null,
+    /// Runs recorded without `postgres` whose hand-over was checked and
+    /// added nothing, with the attempt checked, newest last, at most
+    /// `refused_runs_kept`. Checked again only after a re-run.
+    checked_attempts: ?[]const CheckedAttempt = null,
     /// Blob shas of the history and `index.html` last uploaded to the
     /// report store; null until the first upload.
     dashboard_history_sha: ?[]const u8 = null,
@@ -676,7 +688,10 @@ fn publish(ctx: Ctx, runs: []const WorkflowRun, history: *Blob, state: *State) !
     const candidates = try publishCandidates(ctx.allocator, runs);
     for (candidates) |workflow_run| {
         const run_id = try ctx.allocator.print("{d}", .{workflow_run.id});
-        if (!needsRecord(document.items, run_id) or isRefused(state.*, workflow_run.id)) continue;
+        if (!shouldCheckRun(document.items, state.*, workflow_run, run_id)) continue;
+        // Recorded without postgres: only a re-run can add it, so remember
+        // this attempt when it adds nothing.
+        const recorded = findRun(document.items, run_id) != null;
         const maybe_results = fetchResults(ctx, workflow_run) catch |err| {
             if (!isRefusal(err)) return err;
             std.log.warn("refusing the results of benchmark run {d}: {t}", .{ workflow_run.id, err });
@@ -684,10 +699,12 @@ fn publish(ctx: Ctx, runs: []const WorkflowRun, history: *Blob, state: *State) !
             continue;
         };
         // No hand-over job: a run from before the hand-over, already recorded.
-        const results = maybe_results orelse continue;
-        const entry = try buildEntry(ctx.allocator, results, workflow_run, run_id);
-        if (!try recordRun(&document, entry, run_id)) {
-            std.log.info("benchmark run {d} is already recorded", .{workflow_run.id});
+        const changed = if (maybe_results) |results|
+            try recordRun(&document, try buildEntry(ctx.allocator, results, workflow_run, run_id), run_id)
+        else
+            false;
+        if (!changed) {
+            if (recorded) try rememberAttempt(ctx, state, workflow_run);
             continue;
         }
         const bytes = try pythonJsonAlloc(ctx.allocator, .{ .array = document });
@@ -721,6 +738,43 @@ fn isPublishCandidate(workflow_run: WorkflowRun) bool {
     const branch = workflow_run.head_branch orelse return false;
     const repository = workflow_run.head_repository orelse return false;
     return mem.eql(u8, branch, "main") and mem.eql(u8, repository.full_name, "thalamihq/orchengine");
+}
+
+/// Whether the run's hand-over is worth downloading: not refused, and either
+/// not in the history, or there without `postgres` and re-run since the
+/// attempt last checked.
+fn shouldCheckRun(history: []const std.json.Value, state: State, workflow_run: WorkflowRun, run_id: []const u8) bool {
+    if (isRefused(state, workflow_run.id)) return false;
+    const index = findRun(history, run_id) orelse return true;
+    if (history[index].object.get("postgres") != null) return false;
+    for (state.checked_attempts orelse &.{}) |checked| {
+        if (checked.run_id == workflow_run.id) return workflow_run.run_attempt > checked.run_attempt;
+    }
+    return true;
+}
+
+/// Remembers the checked attempt of a recorded run, replacing an older one.
+fn rememberAttempt(ctx: Ctx, state: *State, workflow_run: WorkflowRun) !void {
+    std.log.info("benchmark run {d} attempt {d} adds nothing to its entry", .{ workflow_run.id, workflow_run.run_attempt });
+    if (ctx.config.check_only) return;
+    state.checked_attempts = try appendAttempt(ctx.allocator, state.checked_attempts orelse &.{}, .{
+        .run_id = workflow_run.id,
+        .run_attempt = workflow_run.run_attempt,
+    });
+    try saveState(ctx.allocator, ctx.io, ctx.config.state_path, state.*);
+}
+
+/// `attempts` without `checked.run_id`, plus `checked`, keeping the newest
+/// `refused_runs_kept`.
+fn appendAttempt(allocator: Allocator, attempts: []const CheckedAttempt, checked: CheckedAttempt) ![]const CheckedAttempt {
+    var kept: std.ArrayList(CheckedAttempt) = .empty;
+    errdefer kept.deinit(allocator);
+    for (attempts) |attempt| {
+        if (attempt.run_id != checked.run_id) try kept.append(allocator, attempt);
+    }
+    try kept.append(allocator, checked);
+    const items = kept.items;
+    return items[items.len -| refused_runs_kept..];
 }
 
 fn isRefused(state: State, run_id: i64) bool {
@@ -1548,7 +1602,7 @@ test "state is missing-null, atomically saved, and corrupt state fails closed" {
     // The on-disk shape is the cursor plus the missing-report, failed-run,
     // refused-run and dashboard markers (null until checkpointed).
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024));
-    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null,\"refused_run_ids\":null,\"dashboard_history_sha\":null,\"dashboard_index_sha\":null}", raw);
+    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null,\"refused_run_ids\":null,\"checked_attempts\":null,\"dashboard_history_sha\":null,\"dashboard_index_sha\":null}", raw);
 
     // The temp file was renamed into place, not left behind.
     const tmp_path = try alloc.print("{s}.tmp", .{path});
@@ -2480,4 +2534,69 @@ test "githubDownload refuses a redirect that changes the scheme and caps the bod
         thread.join();
         try testing.expectError(error.ResponseTooLarge, result);
     }
+}
+
+test "shouldCheckRun re-checks a run recorded without postgres only after a re-run" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Run 111 has no postgres, run 222 has it.
+    const history = try parseHistoryDocument(alloc, fixture_baseline);
+    var workflow_run = candidate_run;
+    var state = State{ .last_timestamp = "" };
+
+    // Not in the history: always checked until recorded or refused.
+    workflow_run.id = 333;
+    try testing.expect(shouldCheckRun(history.items, state, workflow_run, "333"));
+    state.checked_attempts = &.{.{ .run_id = 333, .run_attempt = 5 }};
+    try testing.expect(shouldCheckRun(history.items, state, workflow_run, "333"));
+    state.refused_run_ids = &.{333};
+    try testing.expect(!shouldCheckRun(history.items, state, workflow_run, "333"));
+
+    // Recorded with postgres: never.
+    workflow_run.id = 222;
+    try testing.expect(!shouldCheckRun(history.items, state, workflow_run, "222"));
+
+    // Recorded without postgres: until this attempt was checked.
+    workflow_run.id = 111;
+    workflow_run.run_attempt = 1;
+    state.checked_attempts = null;
+    try testing.expect(shouldCheckRun(history.items, state, workflow_run, "111"));
+    state.checked_attempts = &.{.{ .run_id = 111, .run_attempt = 1 }};
+    try testing.expect(!shouldCheckRun(history.items, state, workflow_run, "111"));
+    // A re-run raises the attempt.
+    workflow_run.run_attempt = 2;
+    try testing.expect(shouldCheckRun(history.items, state, workflow_run, "111"));
+}
+
+test "appendAttempt replaces the run's older attempt and keeps the newest entries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var attempts: []const CheckedAttempt = &.{};
+    attempts = try appendAttempt(alloc, attempts, .{ .run_id = 1, .run_attempt = 1 });
+    attempts = try appendAttempt(alloc, attempts, .{ .run_id = 2, .run_attempt = 1 });
+    attempts = try appendAttempt(alloc, attempts, .{ .run_id = 1, .run_attempt = 2 });
+    try testing.expectEqualSlices(CheckedAttempt, &.{ .{ .run_id = 2, .run_attempt = 1 }, .{ .run_id = 1, .run_attempt = 2 } }, attempts);
+    for (10..10 + refused_runs_kept) |id| attempts = try appendAttempt(alloc, attempts, .{ .run_id = @intCast(id), .run_attempt = 1 });
+    try testing.expectEqual(@as(usize, refused_runs_kept), attempts.len);
+    try testing.expectEqual(@as(i64, 10), attempts[0].run_id);
+}
+
+test "parseWorkflowRuns reads run_attempt, 1 when absent, and state round-trips checked attempts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const runs = try parseWorkflowRuns(alloc, "{\"workflow_runs\":[{\"id\":7,\"run_attempt\":3},{\"id\":8}]}");
+    try testing.expectEqual(@as(i64, 3), runs[0].run_attempt);
+    try testing.expectEqual(@as(i64, 1), runs[1].run_attempt);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try alloc.print(".zig-cache/tmp/{s}/state.json", .{&tmp.sub_path});
+    try saveState(alloc, testing.io, path, .{ .last_timestamp = "t", .checked_attempts = &.{.{ .run_id = 7, .run_attempt = 3 }} });
+    const loaded = (try loadState(alloc, testing.io, path)).?;
+    try testing.expectEqualSlices(CheckedAttempt, &.{.{ .run_id = 7, .run_attempt = 3 }}, loaded.checked_attempts.?);
+    // Older files have no such field.
+    try testing.expect((try parseState(alloc, "{\"last_timestamp\":\"t\"}")).value.checked_attempts == null);
 }
