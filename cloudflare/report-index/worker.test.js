@@ -9,9 +9,11 @@ const shaC = "c".repeat(40);
 function bucket(objects, pageSize = 1000) {
   const sorted = [...objects].sort((a, b) => a.key.localeCompare(b.key));
   const find = (key) => sorted.find((item) => item.key === key);
-  const stored = (item) => ({
-    httpEtag: `"${item.key.length}"`,
-    body: item.body ?? "",
+  const etag = (item) => `"${item.key.length}"`;
+  const stored = (item, withBody = true) => ({
+    httpEtag: etag(item),
+    size: item.size,
+    ...(withBody ? { body: item.body ?? "" } : {}),
     writeHttpMetadata(headers) {
       headers.set("Content-Type", item.type ?? "text/html; charset=utf-8");
     },
@@ -28,9 +30,11 @@ function bucket(objects, pageSize = 1000) {
         cursor: end < matching.length ? String(end) : undefined,
       };
     },
-    async get(key) {
+    async get(key, options) {
       const item = find(key);
-      return item ? stored(item) : null;
+      if (!item) return null;
+      const match = options?.onlyIf?.get?.("If-None-Match");
+      return stored(item, match !== etag(item));
     },
     async head(key) {
       const item = find(key);
@@ -50,8 +54,9 @@ const objects = [
   { key: "uiReport/1/index.html", size: 1, uploaded: "2026-12-22T11:00:00Z" },
 ];
 
-async function get(path, env = { REPORTS: bucket(objects) }, method = "GET") {
-  return worker.fetch(new Request(`https://reports.example${path}`, { method }), env);
+async function get(path, env = { REPORTS: bucket(objects) }, method = "GET", headers = {}) {
+  const url = path.startsWith("https://") ? path : `https://reports.thalamihq.com${path}`;
+  return worker.fetch(new Request(url, { method, headers }), env);
 }
 
 describe("report index", () => {
@@ -87,7 +92,7 @@ describe("report index", () => {
     ]) {
       const response = await get(path);
       expect(response.status).toBe(301);
-      expect(response.headers.get("Location")).toBe(`https://reports.example${target}`);
+      expect(response.headers.get("Location")).toBe(`https://reports.thalamihq.com${target}`);
     }
   });
 
@@ -95,11 +100,41 @@ describe("report index", () => {
     const response = await get(`/dependencyReport/pr-7/${shaA}/report.html`);
     expect(response.status).toBe(200);
     expect(response.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(response.headers.get("Cache-Control")).toBe("private, no-cache");
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(await response.text()).toBe("<html>a</html>");
     const head = await get(`/dependencyReport/pr-7/${shaA}/report.html`, undefined, "HEAD");
     expect(head.status).toBe(200);
+    expect(head.headers.get("Content-Length")).toBe("2048");
     expect(await head.text()).toBe("");
+    const etag = response.headers.get("ETag");
+    const again = await get(`/dependencyReport/pr-7/${shaA}/report.html`, undefined, "GET", { "If-None-Match": etag });
+    expect(again.status).toBe(304);
+    expect(await again.text()).toBe("");
     expect((await get("/dependencyReport/pr-7/missing.html")).status).toBe(404);
+  });
+
+  test("answers nothing on another host or outside the report folder", async () => {
+    for (const url of [
+      `https://report-index.example.workers.dev/dependencyReport/pr-7/${shaA}/report.html`,
+      "https://report-index.example.workers.dev/dependencyReport/",
+      "https://reports.thalamihq.com/uiReport/1/index.html",
+    ]) {
+      expect((await get(url)).status).toBe(404);
+    }
+  });
+
+  test("lists one pull request even when the whole bucket is larger than a listing reads", async () => {
+    const many = Array.from({ length: 25 }, (_, i) => ({
+      key: `dependencyReport/pr-${i + 100}/${shaA}/report.html`,
+      size: 1,
+      uploaded: "2026-12-22T10:00:00Z",
+    }));
+    const env = { REPORTS: bucket([...many, ...objects], 1) };
+    const html = await (await get("/dependencyReport/pr-7/", env)).text();
+    expect(html).toContain(`${shaA}/report.html`);
+    expect(html).toContain(`${shaB}/report.html`);
+    expect(html).not.toContain("Only the first part");
   });
 
   test("refuses other methods", async () => {

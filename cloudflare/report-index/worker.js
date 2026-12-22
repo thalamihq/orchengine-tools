@@ -4,11 +4,14 @@
 // with a page made from the bucket's contents:
 //   /dependencyReport/          every pull request that has a dependency report
 //   /dependencyReport/pr-<n>/   the reports of one pull request, one per commit
-// Every other address under the route is served from the bucket as it is.
+// Every other address under `/dependencyReport/` is served from the bucket.
 //
-// It reads the bucket through the `REPORTS` binding and holds no key. Cloudflare
-// Access asks for the login before a request reaches it.
+// It reads the bucket through the `REPORTS` binding and holds no key. The binding
+// could write too; this code only reads. Cloudflare Access asks for the login on
+// `host` before a request reaches the Worker, and on no other address, so the
+// Worker answers nothing anywhere else, such as on its workers.dev address.
 
+const host = "reports.thalamihq.com";
 const prefix = "dependencyReport/";
 const repo = "https://github.com/thalamihq/orchengine";
 const reportKey = /^dependencyReport\/pr-([1-9][0-9]{0,9})\/([0-9a-f]{40})\/report\.html$/;
@@ -21,6 +24,7 @@ export default {
       return new Response("Method not allowed\n", { status: 405, headers: { Allow: "GET, HEAD" } });
     }
     const url = new URL(request.url);
+    if (url.hostname !== host) return notFound();
     const path = url.pathname;
     if (path === "/dependencyReport" || /^\/dependencyReport\/pr-[0-9]+$/.test(path)) {
       return Response.redirect(`${url.origin}${path}/`, 301);
@@ -28,16 +32,17 @@ export default {
     if (path === "/dependencyReport/") return listing(await pullRequests(env.REPORTS));
     const pull = /^\/dependencyReport\/pr-([1-9][0-9]{0,9})\/$/.exec(path);
     if (pull) return listing(await commits(env.REPORTS, Number(pull[1])));
-    return object(env.REPORTS, path.slice(1), request.method);
+    if (!path.startsWith(`/${prefix}`)) return notFound();
+    return object(env.REPORTS, path.slice(1), request);
   },
 };
 
-/** Reports under the prefix, and whether there were more than it read. */
-export async function readReports(bucket) {
+/** Reports under `within`, and whether there were more than it read. */
+export async function readReports(bucket, within = prefix) {
   const reports = [];
   let cursor;
   for (let page = 0; page < maxPages; page++) {
-    const result = await bucket.list({ prefix, cursor, limit: 1000 });
+    const result = await bucket.list({ prefix: within, cursor, limit: 1000 });
     for (const item of result.objects) {
       const match = reportKey.exec(item.key);
       if (!match) continue;
@@ -75,9 +80,9 @@ async function pullRequests(bucket) {
 }
 
 async function commits(bucket, number) {
-  const { reports, partial } = await readReports(bucket);
-  const mine = reports.filter((report) => report.number === number).sort((a, b) => b.uploaded - a.uploaded);
-  if (mine.length === 0 && !partial) return null;
+  const { reports, partial } = await readReports(bucket, `${prefix}pr-${number}/`);
+  const mine = reports.sort((a, b) => b.uploaded - a.uploaded);
+  if (mine.length === 0) return null;
   const rows = mine.map(
     (report) =>
       `<tr><td><a href="${report.sha}/report.html"><code>${report.sha.slice(0, 7)}</code></a></td>` +
@@ -90,23 +95,30 @@ async function commits(bucket, number) {
     head: "<th>Commit</th><th>Made</th><th>Size</th><th></th>",
     rows,
     partial,
-    empty: "No reports in the part of the bucket that was read.",
+    empty: "",
   };
 }
 
-async function object(bucket, key, method) {
-  const found = method === "HEAD" ? await bucket.head(key) : await bucket.get(key);
-  if (!found) return new Response("Not found\n", { status: 404, headers: textHeaders() });
+async function object(bucket, key, request) {
+  const found =
+    request.method === "HEAD" ? await bucket.head(key) : await bucket.get(key, { onlyIf: request.headers });
+  if (!found) return notFound();
   const headers = new Headers();
   found.writeHttpMetadata(headers);
   headers.set("ETag", found.httpEtag);
   headers.set("Cache-Control", "private, no-cache");
   headers.set("X-Content-Type-Options", "nosniff");
-  return new Response(method === "HEAD" ? null : found.body, { headers });
+  if (request.method === "HEAD") {
+    headers.set("Content-Length", String(found.size));
+    return new Response(null, { headers });
+  }
+  // A failed condition leaves no body: the copy the browser has is current.
+  if (!("body" in found)) return new Response(null, { status: 304, headers });
+  return new Response(found.body, { headers });
 }
 
 function listing(page) {
-  if (!page) return new Response("No reports for this pull request.\n", { status: 404, headers: textHeaders() });
+  if (!page) return notFound();
   const table = page.rows.length
     ? `<table><thead><tr>${page.head}</tr></thead><tbody>${page.rows.join("")}</tbody></table>`
     : `<p>${page.empty}</p>`;
@@ -127,8 +139,11 @@ th{color:#6a737d;font-weight:600}a{color:#0969da}
   });
 }
 
-function textHeaders() {
-  return { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-store" };
+function notFound() {
+  return new Response("Not found\n", {
+    status: 404,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-store" },
+  });
 }
 
 function time(date) {

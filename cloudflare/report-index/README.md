@@ -8,9 +8,12 @@ listings, so the Worker makes two pages from its contents:
 - `https://reports.thalamihq.com/dependencyReport/pr-<number>/`: the reports of one
   pull request, one per commit, newest first.
 
-Any other address under the route is served from the bucket unchanged. The Worker
-holds no key: it reads the bucket through a binding. Cloudflare Access asks for
-the GitHub login before a request reaches it. The pages show only what the bucket
+Any other address under `/dependencyReport/` is served from the bucket. The Worker
+holds no key: it reads the bucket through a binding, which could also write, but
+the code only reads. Cloudflare Access asks for the GitHub login on
+`reports.thalamihq.com` before a request reaches the Worker. Access covers no other
+address, so the Worker answers 404 on any other host, such as its `workers.dev`
+address. The pages show only what the bucket
 holds: pull request numbers, commits, dates and sizes. They load no script.
 
 `report-worker` (`zig/src/report_worker.zig`) writes the reports.
@@ -25,13 +28,16 @@ bun test cloudflare/report-index
 
 In the Cloudflare dashboard, under **Workers & Pages**:
 
-1. Open the Worker `report-index`, or create it from the **Hello World** template
-   with that name.
-2. **Edit code**: replace the code with `worker.js`, then **Deploy**.
-3. **Settings > Bindings**: an R2 bucket binding named `REPORTS` for the bucket
-   `ci-reports`, read only.
-4. **Settings > Domains & Routes**: the route
-   `reports.thalamihq.com/dependencyReport*` in the zone `thalamihq.com`. Turn the
-   `workers.dev` address and preview URLs off, because Access does not cover them.
+1. Create the Worker `report-index` from the **Hello World** template, or open it.
+2. **Settings > Domains & Routes**: turn off the `workers.dev` address and preview
+   URLs, before the Worker can read the bucket.
+3. **Edit code**: replace the code with `worker.js`, then **Deploy**.
+4. **Settings > Bindings**: an R2 bucket binding named `REPORTS` for the bucket
+   `ci-reports`.
+5. **Settings > Domains & Routes**: the route
+   `reports.thalamihq.com/dependencyReport*` in the zone `thalamihq.com`.
+6. Check without a login: `https://reports.thalamihq.com/dependencyReport/` and a
+   report address must redirect to the Access login, and the bucket's **Public
+   Development URL** must be disabled.
 
 Deploy from `main`.
