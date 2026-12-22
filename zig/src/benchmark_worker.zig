@@ -16,7 +16,7 @@
 //!    once to Zulip (`publishing_topic`: run link and reason only) and not
 //!    tried again until a re-run; a run without the job (older runs) is
 //!    skipped. Accepted results become a history entry with `run_id` and
-//!    `workflow_run_url` from the API (`recordRun`: append, or replace in
+//!    `workflow_run_url` from the API (`recordRun`: insert in time order, or replace in
 //!    place when only the new one has `postgres`), written as Python
 //!    `json.dumps(indent=2)` would, and committed to `orchengine-benchmarks`
 //!    `data/history.json` with one contents-API commit per run. When every
@@ -345,7 +345,7 @@ fn postSummaries(ctx: Ctx, zclient: zulip.Client, history_bytes: []const u8, wor
     const allocator = ctx.allocator;
     const config = ctx.config;
     const entries = try parseHistory(allocator, history_bytes);
-    const latest = entries[entries.len - 1];
+    const latest = latestEntry(entries);
     std.log.info("latest entry: {s} commit={s} runner={s} benchmarks={d}", .{ latest.timestamp, latest.commit, latest.runner, latest.benchmarks.len });
 
     if (state.last_timestamp.len == 0) {
@@ -508,6 +508,42 @@ fn parseHistory(allocator: Allocator, body: []const u8) ![]HistoryEntry {
         return error.GithubInvalidJson;
     if (entries.value.len == 0) return error.EmptyHistory;
     return entries.value;
+}
+
+/// The entry with the newest timestamp (the last of equals), wherever it
+/// sits in the history. `entries` is not empty (`parseHistory`).
+fn latestEntry(entries: []const HistoryEntry) HistoryEntry {
+    var latest = entries[0];
+    for (entries[1..]) |entry| {
+        if (timestampOrder(entry.timestamp, latest.timestamp) != .lt) latest = entry;
+    }
+    return latest;
+}
+
+/// Orders ISO-8601 UTC timestamps by time: by second, then by the fraction
+/// as a decimal (`.5Z` is after `Z`, `.50Z` equals `.5Z`). A malformed
+/// timestamp sorts before every valid one.
+fn timestampOrder(a: []const u8, b: []const u8) std.math.Order {
+    const a_sec = parseTimestampSec(a) orelse std.math.minInt(i64);
+    const b_sec = parseTimestampSec(b) orelse std.math.minInt(i64);
+    const by_second = std.math.order(a_sec, b_sec);
+    if (by_second != .eq) return by_second;
+    const a_fraction = fractionDigits(a);
+    const b_fraction = fractionDigits(b);
+    for (0..@max(a_fraction.len, b_fraction.len)) |index| {
+        const a_digit = if (index < a_fraction.len) a_fraction[index] else '0';
+        const b_digit = if (index < b_fraction.len) b_fraction[index] else '0';
+        if (a_digit != b_digit) return std.math.order(a_digit, b_digit);
+    }
+    return .eq;
+}
+
+/// The digits after the seconds' `.`, empty when there are none.
+fn fractionDigits(timestamp: []const u8) []const u8 {
+    if (timestamp.len < 20 or timestamp[19] != '.') return "";
+    var end: usize = 20;
+    while (end < timestamp.len and std.ascii.isDigit(timestamp[end])) end += 1;
+    return timestamp[20..end];
 }
 
 /// Entries after `cursor`, in history order (history is chronological).
@@ -1150,14 +1186,16 @@ fn buildEntry(allocator: Allocator, results: std.json.Value, workflow_run: Workf
     return .{ .object = object };
 }
 
-/// Appends a run that is not in the history. Replaces, in place, a run that
+/// Inserts a run that is not in the history before the first entry with a
+/// later timestamp (appends when there is none), so a run recorded late, by a
+/// retry, keeps the history in time order. Replaces, in place, a run that
 /// is there without `postgres` when the new entry has it (a re-run that
 /// added the Postgres results). Leaves any other recorded run alone.
 /// Returns whether the history changed.
 fn recordRun(history: *std.json.Array, entry: std.json.Value, run_id: []const u8) !bool {
     if (entry != .object) return error.ResultsNotObject;
     const index = findRun(history.items, run_id) orelse {
-        try history.append(entry);
+        try history.insert(insertionIndex(history.items, entry), entry);
         return true;
     };
     if (history.items[index].object.get("postgres") == null and entry.object.get("postgres") != null) {
@@ -1165,6 +1203,18 @@ fn recordRun(history: *std.json.Array, entry: std.json.Value, run_id: []const u8
         return true;
     }
     return false;
+}
+
+/// Index of the first entry whose timestamp is later than `entry`'s; the
+/// end when none is. Entries without a string timestamp are never later.
+fn insertionIndex(history: []const std.json.Value, entry: std.json.Value) usize {
+    const timestamp = stringField(entry.object, "timestamp") orelse return history.len;
+    for (history, 0..) |item, index| {
+        if (item != .object) continue;
+        const other = stringField(item.object, "timestamp") orelse continue;
+        if (timestampOrder(other, timestamp) == .gt) return index;
+    }
+    return history.len;
 }
 
 /// `value` as Python's `json.dumps(value, indent=2)` writes it, plus "\n".
@@ -2781,7 +2831,10 @@ test "githubDownload reports a gone log (404 or 410) as DownloadGone" {
 const FakeBackend = struct {
     allocator: Allocator,
     runs: []const WorkflowRun,
+    /// What GitHub holds; a successful `commit` replaces both.
     history_bytes: []const u8,
+    history_sha: []const u8 = "sha-0",
+    upload_error: ?anyerror = null,
     /// What `downloadResults` gives per run id: results JSON or an error.
     outcomes: []const struct { run_id: i64, results: anyerror![]const u8 },
     commit_error: ?anyerror = null,
@@ -2799,7 +2852,7 @@ const FakeBackend = struct {
 
     fn fetchHistory(self: *FakeBackend) !Blob {
         self.history_fetches += 1;
-        return .{ .sha = "sha-0", .bytes = self.history_bytes };
+        return .{ .sha = self.history_sha, .bytes = self.history_bytes };
     }
 
     fn downloadResults(self: *FakeBackend, workflow_run: WorkflowRun) !?std.json.Value {
@@ -2814,15 +2867,24 @@ const FakeBackend = struct {
     }
 
     fn commit(self: *FakeBackend, bytes: []const u8, sha: []const u8, run_id: i64) ![]const u8 {
-        _ = .{ bytes, sha, run_id };
+        _ = .{ sha, run_id };
         self.commits += 1;
         if (self.commit_error) |err| return err;
-        return self.allocator.print("sha-{d}", .{self.commits});
+        self.history_bytes = bytes;
+        self.history_sha = try self.allocator.print("sha-{d}", .{self.commits});
+        return self.history_sha;
     }
 
+    /// Like `publishDashboard`: uploads when the pair changed, and records
+    /// the pair only after the upload succeeded.
     fn uploadDashboard(self: *FakeBackend, history: Blob, state: *State) !void {
-        _ = .{ history, state };
+        const index_sha = "index-0";
+        if (!dashboardNeedsUpload(state.*, history.sha, index_sha)) return;
         self.uploads += 1;
+        if (self.upload_error) |err| return err;
+        state.dashboard_history_sha = history.sha;
+        state.dashboard_index_sha = index_sha;
+        try self.save(state.*);
     }
 
     fn notify(self: *FakeBackend, text: []const u8) !void {
@@ -2958,4 +3020,102 @@ test "tick: a history entry that fails the dashboard rules stops the upload, not
     try testing.expectEqual(@as(usize, 0), fake.uploads);
     try testing.expectEqualStrings(fixture_baseline, fake.summarized.?);
     try testing.expectEqual(@as(usize, 1), fake.notices.items.len);
+}
+
+test "record: a late run is inserted in time order and the other entries keep their bytes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const before =
+        \\[
+        \\  {
+        \\    "timestamp": "2026-12-16T05:00:00.000Z",
+        \\    "value": 0.1,
+        \\    "run_id": "1"
+        \\  },
+        \\  {
+        \\    "timestamp": "2026-12-18T05:00:00.000Z",
+        \\    "value": 223.865,
+        \\    "run_id": "3"
+        \\  }
+        \\]
+        \\
+    ;
+    var history = try parseHistoryDocument(alloc, before);
+    // Run 2 ran on the 17th but is recorded after run 3, by a retry.
+    const late = try parseResultsForTest(alloc, "{\"timestamp\":\"2026-12-17T05:00:00Z\",\"run_id\":\"2\"}");
+    try testing.expect(try recordRun(&history, late, "2"));
+    try testing.expectEqualStrings(
+        \\[
+        \\  {
+        \\    "timestamp": "2026-12-16T05:00:00.000Z",
+        \\    "value": 0.1,
+        \\    "run_id": "1"
+        \\  },
+        \\  {
+        \\    "timestamp": "2026-12-17T05:00:00Z",
+        \\    "run_id": "2"
+        \\  },
+        \\  {
+        \\    "timestamp": "2026-12-18T05:00:00.000Z",
+        \\    "value": 223.865,
+        \\    "run_id": "3"
+        \\  }
+        \\]
+        \\
+    , try pythonJsonAlloc(alloc, .{ .array = history }));
+    // Newest and equal timestamps still append: equals keep record order.
+    const same = try parseResultsForTest(alloc, "{\"timestamp\":\"2026-12-18T05:00:00.000Z\",\"run_id\":\"4\"}");
+    try testing.expect(try recordRun(&history, same, "4"));
+    try testing.expectEqualStrings("4", history.items[3].object.get("run_id").?.string);
+}
+
+test "latestEntry is the newest timestamp, not the last element" {
+    const entries = [_]HistoryEntry{
+        .{ .timestamp = "2026-12-16T05:00:00.000Z", .commit = "a", .benchmarks = &.{} },
+        .{ .timestamp = "2026-12-18T05:00:00.000Z", .commit = "c", .benchmarks = &.{} },
+        .{ .timestamp = "2026-12-17T05:00:00.000Z", .commit = "b", .benchmarks = &.{} },
+    };
+    try testing.expectEqualStrings("c", latestEntry(&entries).commit);
+    try testing.expectEqualStrings("a", latestEntry(entries[0..1]).commit);
+    // Same second: the fraction orders after none; equals take the last.
+    const close = [_]HistoryEntry{
+        .{ .timestamp = "2026-12-18T05:00:00.500Z", .commit = "x", .benchmarks = &.{} },
+        .{ .timestamp = "2026-12-18T05:00:00Z", .commit = "y", .benchmarks = &.{} },
+        .{ .timestamp = "2026-12-18T05:00:00.500Z", .commit = "z", .benchmarks = &.{} },
+    };
+    try testing.expectEqualStrings("z", latestEntry(&close).commit);
+    try testing.expectEqual(std.math.Order.gt, timestampOrder("2026-12-18T05:00:00.5Z", "2026-12-18T05:00:00Z"));
+    try testing.expectEqual(std.math.Order.eq, timestampOrder("2026-12-18T05:00:00.50Z", "2026-12-18T05:00:00.5Z"));
+    try testing.expectEqual(std.math.Order.lt, timestampOrder("2026-12-18T05:00:00.099Z", "2026-12-18T05:00:00.1Z"));
+}
+
+test "tick: a failed upload after a commit is retried next tick, the shas recorded only on success" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var state = State{ .last_timestamp = "" };
+    const runs = [_]WorkflowRun{fakeRun(333, 1)};
+    var fake: FakeBackend = .{ .allocator = alloc, .runs = &runs, .history_bytes = fake_history, .upload_error = error.UploadFailed, .outcomes = &.{
+        .{ .run_id = 333, .results = fake_results },
+    } };
+    try testing.expectError(error.UploadFailed, tick(&fake, &state));
+    try testing.expectEqual(@as(usize, 1), fake.commits);
+    try testing.expectEqual(@as(usize, 1), fake.uploads);
+    try testing.expect(state.dashboard_history_sha == null);
+    try testing.expect(state.dashboard_index_sha == null);
+    try testing.expect(state.publish_failing);
+
+    fake.upload_error = null;
+    try tick(&fake, &state);
+    // Nothing new to commit; the upload of the committed history happens now.
+    try testing.expectEqual(@as(usize, 1), fake.commits);
+    try testing.expectEqual(@as(usize, 2), fake.uploads);
+    try testing.expectEqualStrings("sha-1", state.dashboard_history_sha.?);
+    try testing.expectEqualStrings("index-0", state.dashboard_index_sha.?);
+    try testing.expect(!state.publish_failing);
+
+    // Unchanged since: no upload.
+    try tick(&fake, &state);
+    try testing.expectEqual(@as(usize, 2), fake.uploads);
 }
