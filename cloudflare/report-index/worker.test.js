@@ -1,0 +1,123 @@
+import { describe, expect, test } from "bun:test";
+import worker, { readReports } from "./worker.js";
+
+const shaA = "a".repeat(40);
+const shaB = "b".repeat(40);
+const shaC = "c".repeat(40);
+
+/** The parts of an R2 bucket binding the worker uses, over a list of objects. */
+function bucket(objects, pageSize = 1000) {
+  const sorted = [...objects].sort((a, b) => a.key.localeCompare(b.key));
+  const find = (key) => sorted.find((item) => item.key === key);
+  const stored = (item) => ({
+    httpEtag: `"${item.key.length}"`,
+    body: item.body ?? "",
+    writeHttpMetadata(headers) {
+      headers.set("Content-Type", item.type ?? "text/html; charset=utf-8");
+    },
+  });
+  return {
+    async list({ prefix, cursor, limit }) {
+      const matching = sorted.filter((item) => item.key.startsWith(prefix));
+      const start = cursor ? Number(cursor) : 0;
+      const size = Math.min(limit, pageSize);
+      const end = start + size;
+      return {
+        objects: matching.slice(start, end).map(({ key, size: bytes, uploaded }) => ({ key, size: bytes, uploaded })),
+        truncated: end < matching.length,
+        cursor: end < matching.length ? String(end) : undefined,
+      };
+    },
+    async get(key) {
+      const item = find(key);
+      return item ? stored(item) : null;
+    },
+    async head(key) {
+      const item = find(key);
+      return item ? stored(item) : null;
+    },
+  };
+}
+
+const objects = [
+  { key: `dependencyReport/pr-7/${shaA}/report.html`, size: 2048, uploaded: "2026-12-20T10:00:00Z", body: "<html>a</html>" },
+  { key: `dependencyReport/pr-7/${shaB}/report.html`, size: 4096, uploaded: "2026-12-21T10:00:00Z" },
+  { key: `dependencyReport/pr-9/${shaC}/report.html`, size: 1024, uploaded: "2026-12-22T10:00:00Z" },
+  // Not reports: other names, a short commit, and a key that only looks like one.
+  { key: "dependencyReport/pr-7/notes.txt", size: 1, uploaded: "2026-12-22T11:00:00Z" },
+  { key: "dependencyReport/pr-7/abc/report.html", size: 1, uploaded: "2026-12-22T11:00:00Z" },
+  { key: `dependencyReport/pr-<b>8</b>/${shaA}/report.html`, size: 1, uploaded: "2026-12-22T11:00:00Z" },
+  { key: "uiReport/1/index.html", size: 1, uploaded: "2026-12-22T11:00:00Z" },
+];
+
+async function get(path, env = { REPORTS: bucket(objects) }, method = "GET") {
+  return worker.fetch(new Request(`https://reports.example${path}`, { method }), env);
+}
+
+describe("report index", () => {
+  test("lists pull requests, latest report first", async () => {
+    const response = await get("/dependencyReport/");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+    const html = await response.text();
+    expect(html.indexOf('href="pr-9/"')).toBeGreaterThan(0);
+    expect(html.indexOf('href="pr-9/"')).toBeLessThan(html.indexOf('href="pr-7/"'));
+    expect(html).toContain("<td>2</td>");
+    expect(html).not.toContain("<b>8</b>");
+    expect(html).not.toContain("<script");
+  });
+
+  test("lists the commits of one pull request, newest first", async () => {
+    const html = await (await get("/dependencyReport/pr-7/")).text();
+    expect(html.indexOf(`${shaB}/report.html`)).toBeLessThan(html.indexOf(`${shaA}/report.html`));
+    expect(html).toContain("<code>aaaaaaa</code>");
+    expect(html).toContain("2026-12-20 10:00 UTC");
+    expect(html).toContain("4 KiB");
+    expect(html).not.toContain("notes.txt");
+  });
+
+  test("answers an unknown pull request with not found", async () => {
+    expect((await get("/dependencyReport/pr-8/")).status).toBe(404);
+  });
+
+  test("adds the slash to a folder address", async () => {
+    for (const [path, target] of [
+      ["/dependencyReport", "/dependencyReport/"],
+      ["/dependencyReport/pr-7", "/dependencyReport/pr-7/"],
+    ]) {
+      const response = await get(path);
+      expect(response.status).toBe(301);
+      expect(response.headers.get("Location")).toBe(`https://reports.example${target}`);
+    }
+  });
+
+  test("serves a report from the bucket as it is", async () => {
+    const response = await get(`/dependencyReport/pr-7/${shaA}/report.html`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+    expect(await response.text()).toBe("<html>a</html>");
+    const head = await get(`/dependencyReport/pr-7/${shaA}/report.html`, undefined, "HEAD");
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+    expect((await get("/dependencyReport/pr-7/missing.html")).status).toBe(404);
+  });
+
+  test("refuses other methods", async () => {
+    expect((await get("/dependencyReport/", undefined, "POST")).status).toBe(405);
+  });
+
+  test("reads every page of the bucket, and says when it stopped early", async () => {
+    const many = Array.from({ length: 25 }, (_, i) => ({
+      key: `dependencyReport/pr-${i + 1}/${shaA}/report.html`,
+      size: 1,
+      uploaded: "2026-12-22T10:00:00Z",
+    }));
+    const all = await readReports(bucket(many, 3));
+    expect(all.reports.length).toBe(25);
+    expect(all.partial).toBe(false);
+    const cut = await readReports(bucket([...many, ...many.map((o) => ({ ...o, key: o.key.replace("report", "x") }))], 1));
+    expect(cut.partial).toBe(true);
+    const html = await (await get("/dependencyReport/", { REPORTS: bucket(many, 1) })).text();
+    expect(html).toContain("Only the first part of the bucket was read");
+  });
+});
