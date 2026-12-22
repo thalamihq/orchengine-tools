@@ -552,7 +552,7 @@ fn fractionDigits(timestamp: []const u8) []const u8 {
 fn pendingEntries(entries: []const HistoryEntry, cursor: []const u8) []const HistoryEntry {
     var start: usize = 0;
     for (entries, 0..) |entry, index| {
-        if (mem.order(u8, entry.timestamp, cursor) != .gt) start = index + 1;
+        if (timestampOrder(entry.timestamp, cursor) != .gt) start = index + 1;
     }
     return entries[start..];
 }
