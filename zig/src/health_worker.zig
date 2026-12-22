@@ -1,16 +1,18 @@
 //! Health worker (Pulse · Health Intern): posts service-health status to
 //! the private `#infra-updates` Zulip stream.
 //!
-//! Runs on the PC (systemd user timer, hourly) and maintains exactly one
+//! Runs on the PC (systemd user timer, every 5 minutes) and maintains exactly one
 //! message in the single `Pulse` topic: it finds Pulse's previous message
 //! (state file id first, then topic discovery) and edits it in place, or
 //! posts a new one when none exists. All checks (services, Zulip API,
 //! credential expiry facts) live in that one bullet list. Process crashes
-//! also get incident messages in a separate PR worker crashes topic.
+//! also get incident messages in a separate PR worker crashes topic, and
+//! so does every change of orchengine's `main` that Buildkite did not make.
 //!
 //! Checks are deterministic `systemctl --user show` queries; no LLM step.
 //! Configuration comes from the environment:
 //!   ZULIP_SERVER, ZULIP_EMAIL, ZULIP_API_KEY
+//!   GITHUB_TOKEN: reads the contents of thalamihq/orchengine
 //! Flags: --check-only (print reports, post/edit nothing)
 
 const std = @import("std");
@@ -41,6 +43,7 @@ const Result = struct {
 
 const Config = struct {
     zulip: zulip.Config,
+    github_token: []const u8,
     state_path: []const u8,
     check_only: bool = false,
 };
@@ -83,10 +86,29 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     }
     var state = try loadState(allocator, io, config.state_path);
     const crash_report = reportPrWorkerCrashes(allocator, io, config.state_path, zclient, &state);
-    const id = try upsertTopicMessage(allocator, zclient, "Pulse", content, &state);
-    try state.put("Pulse", id);
-    try saveState(allocator, io, config.state_path, &state);
+    const pulse_report = updatePulse(allocator, io, config.state_path, zclient, content, &state);
+    // One failure must not hide another, and only one error can be returned.
+    crash_report catch |err| std.log.err("could not report the PR worker's crashes: {t}", .{err});
+    pulse_report catch |err| std.log.err("could not update the health report: {t}", .{err});
+    // Last, so that a GitHub request that hangs cannot hold back the reports and errors above.
+    const main_report = reportMainChanges(allocator, io, config, zclient, &state);
+    main_report catch |err| std.log.err("could not check the changes of main: {t}", .{err});
     try crash_report;
+    try pulse_report;
+    try main_report;
+}
+
+fn updatePulse(
+    allocator: Allocator,
+    io: std.Io,
+    state_path: []const u8,
+    zclient: zulip.Client,
+    content: []const u8,
+    state: *std.StringHashMap(i64),
+) !void {
+    const id = try upsertTopicMessage(allocator, zclient, "Pulse", content, state);
+    try state.put("Pulse", id);
+    try saveState(allocator, io, state_path, state);
 }
 
 fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
@@ -94,6 +116,7 @@ fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
     const home = env.get("HOME") orelse return error.MissingHome;
     var config = Config{
         .zulip = try zulip.Config.fromEnv(env),
+        .github_token = env.get("GITHUB_TOKEN") orelse "",
         .state_path = try allocator.print("{s}/.local/state/health-worker/state.json", .{home}),
     };
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
@@ -237,6 +260,119 @@ fn formatCrash(allocator: Allocator, crash: Crash, timestamp: i64, signal: u8) !
             time.getMinutesIntoHour(),                   time.getSecondsIntoMinute(),
         },
     );
+}
+
+const main_topic = "main changed outside Buildkite";
+const main_cursor_key = "orchengine_main_activity_id";
+const main_repo = "thalamihq/orchengine";
+const main_activity_url = "https://github.com/" ++ main_repo ++ "/activity?ref=main";
+const activity_page_size = 100;
+/// The GitHub App that merges for the Buildkite pipeline.
+const publisher_login = "orchengine-ci[bot]";
+
+/// One entry of GitHub's activity log. Ids grow with time.
+const Activity = struct {
+    id: i64,
+    before: []const u8,
+    after: []const u8,
+    timestamp: []const u8,
+    activity_type: []const u8,
+    actor: ?struct { login: []const u8 } = null,
+};
+
+/// Posts one message for each change of `main` that the publisher did not make.
+fn reportMainChanges(
+    allocator: Allocator,
+    io: std.Io,
+    config: Config,
+    zclient: zulip.Client,
+    state: *std.StringHashMap(i64),
+) !void {
+    // Newest first, and only the last 100 changes: about two busy days.
+    const body = try githubGet(allocator, zclient.http, config.github_token, "https://api.github.com/repos/" ++ main_repo ++ "/activity?ref=refs/heads/main&per_page=" ++ std.fmt.comptimePrint("{d}", .{activity_page_size}));
+    const activities = try std.json.parseFromSliceLeaky([]const Activity, allocator, body, .{ .ignore_unknown_fields = true });
+    if (activities.len == 0) return;
+    const previous = state.get(main_cursor_key) orelse {
+        // Establish a baseline without posting changes from before setup.
+        try state.put(main_cursor_key, activities[0].id);
+        return saveState(allocator, io, config.state_path, state);
+    };
+    // A state file that cannot be written must stop this before it posts, or every run would post again.
+    try saveState(allocator, io, config.state_path, state);
+    if (missesOlderChanges(activities, previous)) {
+        _ = try zclient.postMessage(stream_name, main_topic, ":warning: `main` changed more often than one check can read. Older changes may be missing here: [all changes](" ++ main_activity_url ++ ")");
+        // The gap is reported, so the next run must not report it again.
+        try state.put(main_cursor_key, activities[activities.len - 1].id - 1);
+        try saveState(allocator, io, config.state_path, state);
+    }
+    var index = activities.len;
+    while (index > 0) {
+        index -= 1;
+        const activity = activities[index];
+        if (activity.id <= state.get(main_cursor_key).?) continue;
+        if (try formatMainChange(allocator, activity)) |content| {
+            _ = try zclient.postMessage(stream_name, main_topic, content);
+        }
+        // Checkpoint only after Zulip accepts the message, so a failure repeats an alert instead of losing one.
+        try state.put(main_cursor_key, activity.id);
+        try saveState(allocator, io, config.state_path, state);
+    }
+}
+
+/// A full page that does not reach back to the last reported change.
+fn missesOlderChanges(activities: []const Activity, previous: i64) bool {
+    return activities.len >= activity_page_size and activities[activities.len - 1].id > previous;
+}
+
+/// Null when the publisher made the change.
+fn formatMainChange(allocator: Allocator, activity: Activity) !?[]const u8 {
+    const login = if (activity.actor) |actor| actor.login else "someone unknown";
+    if (mem.eql(u8, login, publisher_login)) return null;
+    const how = if (mem.eql(u8, activity.activity_type, "pr_merge"))
+        "merged a pull request on GitHub"
+    else if (mem.eql(u8, activity.activity_type, "push"))
+        "pushed to `main`"
+    else if (mem.eql(u8, activity.activity_type, "force_push"))
+        "force-pushed `main`"
+    else
+        try allocator.print("changed `main` ({s})", .{activity.activity_type});
+    // A comparison is empty or broken after a force push and for a created or deleted branch.
+    const is_forward = mem.eql(u8, activity.activity_type, "pr_merge") or mem.eql(u8, activity.activity_type, "push");
+    const link = if (is_forward)
+        try allocator.print("https://github.com/" ++ main_repo ++ "/compare/{s}...{s}", .{ activity.before, activity.after })
+    else
+        main_activity_url;
+    return try allocator.print(
+        ":warning: **{s}** {s} at {s}: [changes]({s})\n" ++
+            "- This skipped the full Buildkite checks that run before a merge.\n" ++
+            "- If a Buildkite merge was running, it is refused and needs a new build.\n" ++
+            "- Next time, use the Merge button on the pull request's Buildkite build.",
+        .{ login, how, activity.timestamp, link },
+    );
+}
+
+fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, url: []const u8) ![]const u8 {
+    if (token.len == 0) return error.MissingGithubToken;
+    const authorization = try mem.concat(allocator, u8, &.{ "Bearer ", token });
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    const result = try client.fetch(.{
+        .location = .{ .url = url },
+        .method = .GET,
+        // Zig replays extra headers across a redirect, which would send the token to another host.
+        .redirect_behavior = .not_allowed,
+        .extra_headers = &.{
+            .{ .name = "Authorization", .value = authorization },
+            .{ .name = "Accept", .value = "application/vnd.github+json" },
+            .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
+            .{ .name = "User-Agent", .value = "orchengine-tools" },
+        },
+        .response_writer = &out.writer,
+    });
+    if (result.status != .ok) {
+        std.log.err("GitHub answered HTTP {d}", .{@backingInt(result.status)});
+        return error.GithubHttpStatus;
+    }
+    return out.written();
 }
 
 fn sawNullValuePanic(allocator: Allocator, io: std.Io, crash: Crash) !bool {
@@ -433,4 +569,33 @@ test "crash diagnostics identify the invocation and keep the core local" {
     try std.testing.expect(mem.find(u8, text, "Recognized Zig panic: attempt to use null value") != null);
     try std.testing.expect(mem.find(u8, text, "_SYSTEMD_INVOCATION_ID=00112233445566778899aabbccddeeff") != null);
     try std.testing.expect(mem.find(u8, text, "coredumpctl --since=@1796852252") != null);
+}
+
+test "a change of main is reported unless the publisher made it" {
+    // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const body =
+        \\[{"id":3,"before":"b","after":"c","timestamp":"2026-12-22T03:17:56Z","activity_type":"pr_merge","actor":{"login":"someone","id":1},"ref":"refs/heads/main"},
+        \\ {"id":2,"before":"a","after":"b","timestamp":"2026-12-22T03:00:00Z","activity_type":"push","actor":{"login":"orchengine-ci[bot]"}},
+        \\ {"id":1,"before":"0","after":"a","timestamp":"2026-12-22T02:00:00Z","activity_type":"force_push","actor":null}]
+    ;
+    const activities = try std.json.parseFromSliceLeaky([]const Activity, allocator, body, .{ .ignore_unknown_fields = true });
+    const merged = (try formatMainChange(allocator, activities[0])).?;
+    try std.testing.expect(mem.find(u8, merged, "**someone** merged a pull request on GitHub at 2026-12-22T03:17:56Z") != null);
+    try std.testing.expect(mem.find(u8, merged, "/compare/b...c)") != null);
+    try std.testing.expect(try formatMainChange(allocator, activities[1]) == null);
+    try std.testing.expect(mem.find(u8, (try formatMainChange(allocator, activities[2])).?, "**someone unknown** force-pushed `main` at 2026-12-22T02:00:00Z: [changes](" ++ main_activity_url ++ ")") != null);
+}
+
+test "a full page that starts after the last reported change misses some" {
+    var page: [activity_page_size]Activity = undefined;
+    for (&page, 0..) |*entry, index| {
+        const age: i64 = @intCast(index);
+        entry.* = .{ .id = 1000 - age, .before = "", .after = "", .timestamp = "", .activity_type = "push" };
+    }
+    try std.testing.expect(missesOlderChanges(&page, 900));
+    try std.testing.expect(!missesOlderChanges(&page, 901));
+    try std.testing.expect(!missesOlderChanges(page[0..50], 900));
 }
