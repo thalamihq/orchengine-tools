@@ -66,6 +66,14 @@ jobs:
       - name: Golden fixture check
         run: zig/zlint-rules-golden .out/external/bin/zlint
 
+      # orchengine's `zig build lint` pins this zigdepends next to zlint, so both come from one tools commit.
+      - name: Build zigdepends
+        run: |
+          set -euo pipefail
+          cd zig
+          zig build zigdepends -Doptimize=ReleaseSafe -Dcpu=baseline --prefix "$PWD/../.out/zigdepends"
+          ../.out/zigdepends/bin/zigdepends --help >/dev/null
+
       - name: Package
         run: |
           set -euo pipefail
@@ -74,6 +82,10 @@ jobs:
           tar -C dist -czf dist/zlint-linux-x86_64.tar.gz zlint-linux-x86_64
           (cd dist && sha256sum zlint-linux-x86_64.tar.gz > zlint-linux-x86_64.tar.gz.sha256)
           cat dist/zlint-linux-x86_64.tar.gz.sha256
+          cp .out/zigdepends/bin/zigdepends dist/zigdepends-linux-x86_64
+          tar -C dist -czf dist/zigdepends-linux-x86_64.tar.gz zigdepends-linux-x86_64
+          (cd dist && sha256sum zigdepends-linux-x86_64.tar.gz > zigdepends-linux-x86_64.tar.gz.sha256)
+          cat dist/zigdepends-linux-x86_64.tar.gz.sha256
 
       - name: Publish release
         uses: softprops/action-gh-release@v3
@@ -81,3 +93,5 @@ jobs:
           files: |
             dist/zlint-linux-x86_64.tar.gz
             dist/zlint-linux-x86_64.tar.gz.sha256
+            dist/zigdepends-linux-x86_64.tar.gz
+            dist/zigdepends-linux-x86_64.tar.gz.sha256
