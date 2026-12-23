@@ -23,17 +23,6 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run zigdepends");
     run_step.dependOn(&run.step);
 
-    const orche_mod = b.createModule(.{
-        .root_source_file = b.path("src/orche.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const orche = b.addExecutable(.{
-        .name = "orche",
-        .root_module = orche_mod,
-    });
-    b.installArtifact(orche);
-
     const github_wire_mod = b.createModule(.{
         .root_source_file = b.path("src/github_wire_main.zig"),
         .target = target,

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Check this tools checkout against the current orchengine main.
+# Check this tools checkout against the current orchengine main: its
+# `zig build lint`, run with the zlint and zigdepends this checkout builds.
 set -euo pipefail
 
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="${ORCHENGINE_REPO:-https://github.com/thalamihq/orchengine.git}"
-# Build the zlint this checkout pins, into the bin/ that orche runs it from.
+# Build the zlint this checkout pins, into bin/ here.
 unset TOOLS_BIN ZLINT_DIR ZLINT_SRC_DIR
 
 tmp="$(mktemp -d)"
@@ -13,6 +14,8 @@ trap 'rm -rf "$tmp"' EXIT
 git clone --quiet --depth 1 --branch main "$repo" "$tmp/orchengine"
 echo "orchengine-check: orchengine main is $(git -C "$tmp/orchengine" rev-parse HEAD)"
 
-(cd "$src" && zig build -Doptimize=ReleaseSafe)
-"$src/zig-out/bin/orche" check --source --tools-dir "$src/.." "$tmp/orchengine"
+(cd "$src" && zig build zigdepends -Doptimize=ReleaseSafe)
+"$src/zlint-rules-build"
+(cd "$tmp/orchengine" && zig build lint \
+    -Dzlint="$src/bin/zlint-orche" -Dzigdepends="$src/zig-out/bin/zigdepends")
 echo "orchengine-check: OK"

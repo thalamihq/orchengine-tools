@@ -6,7 +6,7 @@ set -euo pipefail
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-unset ZLINT_DIR ZLINT_SRC_DIR ZLINT_VERSION ZLINT_RELEASE_TAG
+unset ZLINT_DIR ZLINT_SRC_DIR ZLINT_VERSION
 
 fail() {
     echo "zlint-scripts-test: $1" >&2
@@ -24,8 +24,7 @@ commit() {
 
 # Each script reads its neighbours, so run copies next to stubbed inputs.
 mkdir -p "$tmp/tools/zlint_rules" "$tmp/tools/tasks" "$tmp/path"
-cp "$src/zlint-src" "$src/zlint-rules-test" "$src/zlint-release" \
-    "$src/zlint-release.env" "$tmp/tools/"
+cp "$src/zlint-src" "$src/zlint-rules-test" "$src/zlint-release" "$tmp/tools/"
 touch "$tmp/tools/zlint_rules/rule.zig"
 
 git init --quiet "$tmp/origin"
@@ -83,13 +82,14 @@ release_version() {
     grep -o -- '-Dversion=[^ ]*' "$tmp/zig.args"
 }
 
-tag="$(
-    # shellcheck source=/dev/null
-    . "$src/zlint-release.env"
-    printf '%s\n' "$ZLINT_RELEASE_TAG"
-)"
-[ "$(release_version)" = "-Dversion=${tag#zlint-v}" ] ||
-    fail "zlint-release version does not follow the pinned tag $tag"
+# The copy is outside any repository, so there is no tag to read.
+[ "$(release_version)" = "-Dversion=0.0.0-dev" ] ||
+    fail "zlint-release without a tag is not 0.0.0-dev"
+git init --quiet "$tmp/tools"
+commit "$tmp/tools" tagged >/dev/null
+git -C "$tmp/tools" tag zlint-v0.10.0-orche.9
+[ "$(release_version)" = "-Dversion=0.10.0-orche.9" ] ||
+    fail "zlint-release version does not follow the newest zlint-v tag"
 [ "$(ZLINT_VERSION=1.2.3 release_version)" = "-Dversion=1.2.3" ] ||
     fail "zlint-release ignores ZLINT_VERSION"
 
