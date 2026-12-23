@@ -35,11 +35,8 @@ const preview = @import("worker_preview.zig");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 
-/// Marker the dependency-preview workflow writes in its PR comment.
-const report_marker = "<!-- zigdepends-preview -->";
-
-/// Marker owned by this worker. Deliberately distinct from `report_marker`
-/// so a worker-owned write never selects an old CI-authored comment.
+/// Marker owned by this worker. Deliberately distinct from the old CI comment's
+/// `<!-- zigdepends-preview -->`, so a worker-owned write never selects it.
 const preview_marker = "<!-- orchengine-worker-preview -->";
 
 const Config = struct {
@@ -472,31 +469,6 @@ fn summarizeChecks(value: std.json.Value) !CheckSummary {
         }
     }
     return summary;
-}
-
-fn latestReportUrl(ctx: *Ctx, config: Config, number: i64) ![]const u8 {
-    const url = try ctx.allocator.print(
-        "https://api.github.com/repos/{s}/{s}/issues/{d}/comments?per_page=100",
-        .{ config.owner, config.repo, number },
-    );
-    const reply = try githubGet(ctx.*, config.github_token, url);
-    const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, reply.body, .{}) catch
-        return error.GithubInvalidJson;
-    return latestReportFrom(jsonArray(parsed.value) orelse return error.GithubInvalidJson);
-}
-
-fn latestReportFrom(comments: []std.json.Value) []const u8 {
-    var latest: []const u8 = "";
-    for (comments) |comment| {
-        const body = stringField(comment, "body") orelse continue;
-        const marker = mem.find(u8, body, report_marker) orelse continue;
-        const rest = body[marker + report_marker.len ..];
-        const open = mem.find(u8, rest, "](") orelse continue;
-        const after = rest[open + 2 ..];
-        const close = mem.findScalar(u8, after, ')') orelse continue;
-        latest = after[0..close];
-    }
-    return latest;
 }
 
 // ---------------------------------------------------------------------------
@@ -985,16 +957,9 @@ fn syncPr(ctx: *Ctx, config: Config, entries: *std.ArrayList(PrState), pr: std.j
     const checks = try checkSummary(ctx, config, sha);
     const reviews = try fetchReviews(ctx, config, number);
     const summary = reviewSummary(reviews);
-    // Official same-repo PRs read the report's commit status (the
-    // old CI comment no longer exists there, and any historical one is
-    // stale). Other repos keep the legacy comment-reading behaviour.
+    // Only official same-repo PRs have a report, linked from its commit status.
     const official = officialSameRepo(config, pr);
-    const report = if (official)
-        resolvePreview(ctx, config, entry, number, sha)
-    else if (isOfficialRepo(config.owner, config.repo))
-        "" // Official-repo fork head: no legacy CI comment, it would be stale.
-    else
-        try latestReportUrl(ctx, config, number);
+    const report = if (official) resolvePreview(ctx, config, entry, number, sha) else "";
     const card = try buildCard(ctx.allocator, .{
         .number = number,
         .title = title,
@@ -1239,20 +1204,6 @@ test "percent-encodes every reserved byte" {
     try std.testing.expectEqualStrings("a+b=%C3%BC%26%3D", encoded);
 }
 
-test "extracts the latest report link from marked comments" {
-    const body =
-        \\[{"body":"no marker https://x"},
-        \\ {"body":"<!-- zigdepends-preview --> [Open](https://a.example/report.html)"},
-        \\ {"body":"<!-- zigdepends-preview --> [Open](https://b.example/report.html) more"}]
-    ;
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings(
-        "https://b.example/report.html",
-        latestReportFrom(parsed.value.array.items),
-    );
-}
-
 test "keeps the newest review per human and drops bots" {
     const body =
         \\[{"id":1,"state":"COMMENTED","user":{"login":"alice","type":"User"}},
@@ -1380,7 +1331,7 @@ test "null review users and comment records do not mask valid results" {
     const input =
         \\[null,{"id":5,"state":"APPROVED","user":null},
         \\{"id":6,"state":"APPROVED","user":{"login":"alice"}},
-        \\{"body":"<!-- zigdepends-preview --> [Open](https://a.example/report.html)"}]
+        \\{"body":"a comment record"}]
     ;
     const parsed = try std.json.parseFromSlice([]std.json.Value, std.testing.allocator, input, .{});
     defer parsed.deinit();
@@ -1388,7 +1339,6 @@ test "null review users and comment records do not mask valid results" {
     defer std.testing.allocator.free(reviews);
     try std.testing.expectEqual(@as(usize, 1), reviews.len);
     try std.testing.expectEqualStrings("alice", reviews[0].login);
-    try std.testing.expectEqualStrings("https://a.example/report.html", latestReportFrom(parsed.value));
 }
 
 test "state survives replacement and still rejects corrupt JSON" {
