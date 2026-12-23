@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Test orchengine-check with a throwaway repository and a stub zig and orche.
+# Test orchengine-check with a throwaway repository, a stub zig and a stub
+# zlint-rules-build.
 set -euo pipefail
 
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,16 +13,27 @@ fail() {
     exit 1
 }
 
-mkdir -p "$tmp/tools/zig/zig-out/bin" "$tmp/path" "$tmp/scratch"
+mkdir -p "$tmp/tools/zig" "$tmp/path" "$tmp/scratch"
 cp "$src/orchengine-check" "$tmp/tools/zig/"
-printf '#!/bin/sh\npwd >"%s"\n[ ! -e "%s" ]\n' "$tmp/built" "$tmp/broken" >"$tmp/path/zig"
-# Passes only for `check --source --tools-dir <tools> <clone of main>`.
-cat >"$tmp/tools/zig/zig-out/bin/orche" <<'STUB'
+tools="$tmp/tools/zig"
+# Records that it ran with none of the overrides orchengine-check unsets.
+cat >"$tools/zlint-rules-build" <<STUB
 #!/bin/sh
-[ -z "${TOOLS_BIN:-}${ZLINT_DIR:-}${ZLINT_SRC_DIR:-}" ] && [ "$1 $2 $3" = "check --source --tools-dir" ] &&
-    [ -x "$4/zig/orchengine-check" ] && [ "$(cat "$5/state")" = good ]
+[ -z "\${TOOLS_BIN:-}\${ZLINT_DIR:-}\${ZLINT_SRC_DIR:-}" ] && touch "$tmp/rules-built"
 STUB
-chmod +x "$tmp/path/zig" "$tmp/tools/zig/zig-out/bin/orche"
+# The tools build records where it ran and fails while "broken" exists. The
+# lint build passes only with this checkout's tools, on a clone of main.
+cat >"$tmp/path/zig" <<STUB
+#!/bin/sh
+if [ "\$*" = "build zigdepends -Doptimize=ReleaseSafe" ]; then
+    pwd >"$tmp/built"
+    [ ! -e "$tmp/broken" ]
+    exit
+fi
+[ "\$*" = "build lint -Dzlint=$tools/bin/zlint-orche -Dzigdepends=$tools/zig-out/bin/zigdepends" ] &&
+    [ -e "$tmp/rules-built" ] && [ "\$(cat state)" = good ]
+STUB
+chmod +x "$tmp/path/zig" "$tools/zlint-rules-build"
 
 git init --quiet --initial-branch=main "$tmp/origin"
 commit() {
@@ -32,9 +44,10 @@ commit() {
 }
 
 check() {
+    rm -f "$tmp/rules-built"
     PATH="$tmp/path:$PATH" TMPDIR="$tmp/scratch" TOOLS_BIN="$tmp/other" \
         ZLINT_DIR="$tmp/other" ZLINT_SRC_DIR="$tmp/other" \
-        ORCHENGINE_REPO="$tmp/origin" "$tmp/tools/zig/orchengine-check" >"$tmp/log" 2>&1
+        ORCHENGINE_REPO="$tmp/origin" "$tools/orchengine-check" >"$tmp/log" 2>&1
 }
 
 commit bad
@@ -42,8 +55,8 @@ git -C "$tmp/origin" branch other
 commit good
 # Only main counts, whatever branch the repository has checked out.
 git -C "$tmp/origin" checkout --quiet other
-check || fail "failed although orche passes"
-[ "$(cat "$tmp/built")" = "$tmp/tools/zig" ] || fail "did not build its own checkout"
+check || fail "failed although lint passes"
+[ "$(cat "$tmp/built")" = "$tools" ] || fail "did not build its own checkout"
 [ -z "$(ls -A "$tmp/scratch")" ] || fail "left files behind after a pass"
 
 touch "$tmp/broken"
@@ -52,7 +65,7 @@ rm "$tmp/broken"
 
 git -C "$tmp/origin" checkout --quiet main
 commit bad
-if check; then fail "passed although orche fails on the newest main"; fi
+if check; then fail "passed although lint fails on the newest main"; fi
 [ -z "$(ls -A "$tmp/scratch")" ] || fail "left files behind after a failure"
 
 echo "orchengine-check-test: OK"

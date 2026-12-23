@@ -62,12 +62,11 @@ jobs:
           zig build -Doptimize=ReleaseSafe
           zig build test
           ../../zig/bin/zlint-orche --deny-warnings -c ../../zig/zlint.json src
-      - run: cd zig && ./zig-out/bin/orche --help
       - run: cd zig && ./zigdepends-test
       - name: ShellCheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update; sudo apt-get install -y shellcheck; }
-          shellcheck zig/orchengine-check zig/orchengine-check-test zig/zlint-download zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test zig/zlint-scripts-test zig/zigdepends zig/zigdepends-build zig/zigdepends-test zig/zigdepends-diff-test opencode-plugins/orch-usage/systemd/daily-report.sh
+          shellcheck zig/orchengine-check zig/orchengine-check-test zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test zig/zlint-scripts-test zig/zigdepends zig/zigdepends-build zig/zigdepends-test zig/zigdepends-diff-test opencode-plugins/orch-usage/systemd/daily-report.sh
 
   zigdepends-preview:
     name: Dependency preview

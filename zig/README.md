@@ -8,42 +8,21 @@ the Go tools, nothing here is imported by the analyzed project.
 The Zig code here follows the same allocation, ownership, and capability
 contract as the engine: [allocation-rules.md](docs/allocation-rules.md).
 
-## orche
+## Checking against orchengine
 
-`orche` is the tooling runner. It operates on a target checkout and keeps all
-tool implementation out of the analyzed repository.
+orchengine lints itself with `zig build lint`, which runs the prebuilt zlint
+and `zigdepends` pinned in its `lint/build.zig.zon`. `-Dzlint=<path>` and
+`-Dzigdepends=<path>` run other builds of them, such as the ones built here:
 
 ```bash
-cd ~/Projects/orchengine-tools/zig
-zig build -Doptimize=ReleaseSafe
-
-# local source build of zlint + full gate
-./zig-out/bin/orche verify ~/Projects/orchengine-zig
-
-# CI: use the pinned prebuilt zlint
-./zig-out/bin/orche verify --release ~/Projects/orchengine-zig
+cd ~/Projects/orchengine
+zig build lint -Dzlint=$HOME/Projects/orchengine-tools/zig/bin/zlint-orche \
+    -Dzigdepends=$HOME/Projects/orchengine-tools/zig/zig-out/bin/zigdepends
 ```
 
-Commands:
-
-- `lint` — build/select zlint, run it, and `zig fmt --check`
-- `check` — merge zlint findings with zdepends project findings; artifacts stay in a unique `.tmp/check-*` directory on failure
-- `verify` — check, build, test, TSan, generation check, system tests
-- `test-system`, `generation-check`
-- `coverage`, `coverage-view`, `test-audit`
-- `typecheck-js`, `test-js`, `build-ui`, `test-ui`, `test-ui-update`, `watch-ui`
-  (these run the frontend's scripts with Bun, which must be on `PATH`)
-
-`orche` is Linux-only for now. The multiplatform follow-up is
-[#26](https://github.com/thalamihq/orchengine-tools/issues/26). The zlint
-tooling is not: `zlint-rules-build`, `zlint-rules-test`, `zlint-rules-golden`,
-and `zlint-release` all run on macOS (aarch64 and x86_64) as well as Linux.
-
-### Checking against orchengine
-
-`orchengine-check` builds zlint with the rules of this checkout, `orche` and
-`zigdepends`, and runs `orche check` on a fresh clone of `orchengine` `main`.
-It checks the checkout it is in, so run it from the root of your branch's
+`orchengine-check` does that on a fresh clone of `orchengine` `main`, with
+zlint built with the rules of this checkout and `zigdepends` built from it. It
+checks the checkout it is in, so run it from the root of your branch's
 worktree:
 
 ```bash
@@ -51,7 +30,6 @@ zig/orchengine-check
 ```
 
 It exits non-zero when there is an error, and removes the clone either way.
-As with `orche check`, a failed run keeps its zlint report in `zig/.tmp/`.
 `orchengine` is private, so this needs access to it and is not part of this
 repository's CI. `ORCHENGINE_REPO` overrides the URL or path it clones.
 
@@ -59,9 +37,11 @@ It does not notice:
 
 - a renamed or removed rule option, because zlint ignores options it does not
   know;
-- a problem in the prebuilt zlint that `orche check --release` downloads. After
-  changing `zlint-release.env`, also run `orche check --release` on an
-  `orchengine` checkout.
+- a problem in a published release. After publishing one and pointing
+  orchengine's `lint/build.zig.zon` at it, run `zig build lint` there.
+
+The zlint tooling, `zlint-rules-build`, `zlint-rules-test`, `zlint-rules-golden`
+and `zlint-release`, runs on macOS (aarch64 and x86_64) as well as Linux.
 
 ## github-wire
 
@@ -193,8 +173,10 @@ the artifact for the host — `zlint-linux-x86_64`, `zlint-macos-aarch64`, or
 `zlint-macos-x86_64` — and writes it to `out/release/`. The release workflow at
 `.github/workflows/zlint-release.yml` publishes only `linux-x86_64` tarballs on a
 `zlint-v*` tag: zlint, after the golden test, and `zigdepends` from the same
-commit. orchengine pins both in its `build.zig.zon` for `zig build lint`. macOS consumers build the same commit with
-`zlint-release` or `zlint-rules-build`.
+commit. orchengine pins both in its `lint/build.zig.zon` for `zig build lint`,
+the only pin of a release. macOS consumers build the same commit with
+`zlint-release` or `zlint-rules-build`. A local `zlint-release` takes its version
+from the newest `zlint-v*` tag it sees, or `ZLINT_VERSION`.
 
 The binary contains the rule set from this repository at that commit. Changing
 a rule requires a new release; use the source build during rule development.

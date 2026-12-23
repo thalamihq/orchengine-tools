@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Build and smoke-test the pinned zlint release artifact for this host.
+# Build and smoke-test the zlint release artifact for this host.
 set -euo pipefail
 
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=/dev/null
-. "$src/zlint-release.env"
-version="${ZLINT_VERSION:-${ZLINT_RELEASE_TAG#zlint-v}}"
+# The release workflow passes the tag's version. A local build takes the
+# newest zlint-v* tag it can see, and a checkout without one says "dev".
+tag="$(git -C "$src" describe --tags --abbrev=0 --match 'zlint-v*' 2>/dev/null || true)"
+version="${ZLINT_VERSION:-${tag:+${tag#zlint-v}}}"
+version="${version:-0.0.0-dev}"
 out="$src/out/release"
 
 case "$(uname -s)-$(uname -m)" in
