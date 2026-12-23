@@ -19,11 +19,21 @@
 //! when the tools start to fail, one when they pass again, and one for a new
 //! failure issue.
 //!
+//! With CI_ZULIP_EMAIL and CI_ZULIP_API_KEY, everything about CI goes to the
+//! `ci` stream as that bot: the changes of `main` and the CI image above, and
+//! two more topics. `Slow tests` gets a message for each ticket `ci-slow-tests`
+//! opened in orchengine: an issue labelled `quality`, by a bot, whose first line
+//! is `<!-- ci-slow-test <64 hex> -->`. `Failed merges` gets one for each merge
+//! build that failed. Without those settings the first two stay in
+//! `#infra-updates` and the other two are off.
+//!
 //! Checks are deterministic `systemctl --user show` queries; no LLM step.
 //! Configuration comes from the environment:
 //!   ZULIP_SERVER, ZULIP_EMAIL, ZULIP_API_KEY
 //!   GITHUB_TOKEN: a token for thalamihq/orchengine with Contents: read and
 //!   Issues: read
+//!   CI_ZULIP_EMAIL, CI_ZULIP_API_KEY: optional, the bot of the `ci` stream
+//!   BUILDKITE_TOKEN: optional, an API token with read_builds, for `Failed merges`
 //! Flags: --check-only (print reports, post/edit nothing)
 
 const std = @import("std");
@@ -32,6 +42,7 @@ const Allocator = mem.Allocator;
 const zulip = @import("zulip.zig");
 
 const stream_name = "infra-updates";
+const ci_stream_name = "ci";
 
 const Check = struct {
     topic: []const u8,
@@ -55,9 +66,22 @@ const Result = struct {
 
 const Config = struct {
     zulip: zulip.Config,
+    /// The bot of the `ci` stream, or null to keep CI news in `infra-updates`.
+    ci_zulip: ?zulip.Config = null,
     github_token: []const u8,
+    buildkite_token: []const u8 = "",
     state_path: []const u8,
     check_only: bool = false,
+};
+
+/// A stream and the bot that posts there.
+const Channel = struct {
+    zclient: zulip.Client,
+    stream: []const u8,
+
+    fn post(self: Channel, topic: []const u8, content: []const u8) !void {
+        _ = try self.zclient.postMessage(self.stream, topic, content);
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -103,14 +127,25 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     crash_report catch |err| std.log.err("could not report the PR worker's crashes: {t}", .{err});
     pulse_report catch |err| std.log.err("could not update the health report: {t}", .{err});
     // Last, so that a GitHub request that hangs cannot hold back the reports and errors above.
-    const main_report = reportMainChanges(allocator, io, config, zclient, &state);
+    const ci: Channel = if (config.ci_zulip) |ci_zulip|
+        .{ .zclient = .{ .allocator = allocator, .http = &client, .config = ci_zulip }, .stream = ci_stream_name }
+    else
+        .{ .zclient = zclient, .stream = stream_name };
+    const main_report = reportMainChanges(allocator, io, config, ci, &state);
     main_report catch |err| std.log.err("could not check the changes of main: {t}", .{err});
-    const image_report = reportCiImage(allocator, io, config, zclient, &state, github_api);
+    const image_report = reportCiImage(allocator, io, config, ci, &state, github_api);
     image_report catch |err| std.log.err("could not report the CI image: {t}", .{err});
+    const has_ci = config.ci_zulip != null;
+    const slow_report = if (has_ci) reportSlowTests(allocator, io, config, ci, &state, github_api) else {};
+    slow_report catch |err| std.log.err("could not report the tickets for slow tests: {t}", .{err});
+    const merge_report = if (has_ci and config.buildkite_token.len > 0) reportFailedMerges(allocator, io, config, ci, &state, buildkite_api) else {};
+    merge_report catch |err| std.log.err("could not report the failed merges: {t}", .{err});
     try crash_report;
     try pulse_report;
     try main_report;
     try image_report;
+    try slow_report;
+    try merge_report;
 }
 
 fn updatePulse(
@@ -129,9 +164,12 @@ fn updatePulse(
 fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
     const env = init.environ_map;
     const home = env.get("HOME") orelse return error.MissingHome;
+    const zulip_config = try zulip.Config.fromEnv(env);
     var config = Config{
-        .zulip = try zulip.Config.fromEnv(env),
+        .zulip = zulip_config,
+        .ci_zulip = try parseCiZulip(zulip_config, env.get("CI_ZULIP_EMAIL") orelse "", env.get("CI_ZULIP_API_KEY") orelse ""),
         .github_token = env.get("GITHUB_TOKEN") orelse "",
+        .buildkite_token = env.get("BUILDKITE_TOKEN") orelse "",
         .state_path = try allocator.print("{s}/.local/state/health-worker/state.json", .{home}),
     };
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
@@ -146,6 +184,17 @@ fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
             return error.UnknownArgument;
         }
     }
+    return config;
+}
+
+/// Null without both settings. Only one of them is a mistake that must not go unnoticed.
+fn parseCiZulip(base: zulip.Config, email: []const u8, api_key: []const u8) !?zulip.Config {
+    if (email.len == 0 and api_key.len == 0) return null;
+    if (email.len == 0) return error.MissingCiZulipEmail;
+    if (api_key.len == 0) return error.MissingCiZulipApiKey;
+    var config = base;
+    config.email = email;
+    config.api_key = api_key;
     return config;
 }
 
@@ -300,11 +349,11 @@ fn reportMainChanges(
     allocator: Allocator,
     io: std.Io,
     config: Config,
-    zclient: zulip.Client,
+    channel: Channel,
     state: *std.StringHashMap(i64),
 ) !void {
     // Newest first, and only the last 100 changes: about two busy days.
-    const body = try githubGet(allocator, zclient.http, config.github_token, "https://api.github.com/repos/" ++ main_repo ++ "/activity?ref=refs/heads/main&per_page=" ++ std.fmt.comptimePrint("{d}", .{activity_page_size}));
+    const body = try githubGet(allocator, channel.zclient.http, config.github_token, "https://api.github.com/repos/" ++ main_repo ++ "/activity?ref=refs/heads/main&per_page=" ++ std.fmt.comptimePrint("{d}", .{activity_page_size}));
     const activities = try std.json.parseFromSliceLeaky([]const Activity, allocator, body, .{ .ignore_unknown_fields = true });
     if (activities.len == 0) return;
     const previous = state.get(main_cursor_key) orelse {
@@ -315,7 +364,7 @@ fn reportMainChanges(
     // A state file that cannot be written must stop this before it posts, or every run would post again.
     try saveState(allocator, io, config.state_path, state);
     if (missesOlderChanges(activities, previous)) {
-        _ = try zclient.postMessage(stream_name, main_topic, ":warning: `main` changed more often than one check can read. Older changes may be missing here: [all changes](" ++ main_activity_url ++ ")");
+        try channel.post(main_topic, ":warning: `main` changed more often than one check can read. Older changes may be missing here: [all changes](" ++ main_activity_url ++ ")");
         // The gap is reported, so the next run must not report it again.
         try state.put(main_cursor_key, activities[activities.len - 1].id - 1);
         try saveState(allocator, io, config.state_path, state);
@@ -326,7 +375,7 @@ fn reportMainChanges(
         const activity = activities[index];
         if (activity.id <= state.get(main_cursor_key).?) continue;
         if (try formatMainChange(allocator, activity)) |content| {
-            _ = try zclient.postMessage(stream_name, main_topic, content);
+            try channel.post(main_topic, content);
         }
         // Checkpoint only after Zulip accepts the message, so a failure repeats an alert instead of losing one.
         try state.put(main_cursor_key, activity.id);
@@ -382,6 +431,7 @@ const Author = struct { id: i64, type: []const u8 };
 
 const Issue = struct {
     number: i64,
+    title: []const u8 = "",
     body: ?[]const u8 = null,
     user: ?Author = null,
     /// The issues list also returns pull requests, which have this field.
@@ -468,11 +518,11 @@ fn reportCiImage(
     allocator: Allocator,
     io: std.Io,
     config: Config,
-    zclient: zulip.Client,
+    channel: Channel,
     state: *std.StringHashMap(i64),
     api: []const u8,
 ) !void {
-    const latest = try readImageState(allocator, zclient.http, config.github_token, api) orelse return;
+    const latest = try readImageState(allocator, channel.zclient.http, config.github_token, api) orelse return;
     // Issue numbers only grow. An older one is found only when the posted one was
     // deleted or lost its label, and says nothing about the build now.
     if (state.get(image_issue_key)) |posted_issue| {
@@ -486,7 +536,7 @@ fn reportCiImage(
     }
     // A state file that cannot be written must stop this before it posts, or every run would post again.
     try saveState(allocator, io, config.state_path, state);
-    _ = try zclient.postMessage(stream_name, image_topic, try formatImageMessage(allocator, latest));
+    try channel.post(image_topic, try formatImageMessage(allocator, latest));
     // Recorded only after Zulip accepts the message, so a failed post is retried.
     try state.put(image_issue_key, latest.issue);
     try state.put(image_failed_key, @intFromBool(latest.marker.failed));
@@ -507,11 +557,15 @@ fn formatImageMessage(allocator: Allocator, latest: ImageState) ![]const u8 {
     );
     const excerpt = try formatExcerpt(allocator, latest.body);
     if (excerpt.len == 0) return headline;
-    // Zulip reads nothing inside a code block, so the text cannot mention anyone.
-    // A fence longer than every run of backticks in the text cannot be closed by it.
-    const fence = try allocator.alloc(u8, @max(3, longestRun(excerpt, '`') + 1));
+    return mem.concat(allocator, u8, &.{ headline, "\n", try codeBlock(allocator, excerpt) });
+}
+
+/// Zulip reads nothing inside a code block, so the text cannot mention anyone.
+/// A fence longer than every run of backticks in the text cannot be closed by it.
+fn codeBlock(allocator: Allocator, text: []const u8) ![]const u8 {
+    const fence = try allocator.alloc(u8, @max(3, longestRun(text, '`') + 1));
     @memset(fence, '`');
-    return allocator.print("{s}\n{s}text\n{s}\n{s}", .{ headline, fence, excerpt, fence });
+    return allocator.print("{s}text\n{s}\n{s}", .{ fence, text, fence });
 }
 
 /// The text after the marker line, without its middle when it is long.
@@ -540,8 +594,143 @@ fn longestRun(text: []const u8, wanted: u8) usize {
     return longest;
 }
 
-fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, url: []const u8) ![]const u8 {
-    if (token.len == 0) return error.MissingGithubToken;
+const slow_topic = "Slow tests";
+const slow_issue_key = "slow_test_issue";
+
+/// Whether the first line of `body` is the marker of a ticket for a slow test.
+fn isSlowTestTicket(body: []const u8) bool {
+    var lines = mem.splitScalar(u8, body, '\n');
+    const line = mem.trimEnd(u8, lines.first(), " \r");
+    const rest = mem.cutPrefix(u8, line, "<!-- ci-slow-test ") orelse return false;
+    const hash = mem.cutSuffix(u8, rest, " -->") orelse return false;
+    return hash.len == 64 and allHex(hash);
+}
+
+/// Posts one message for each new ticket, oldest first.
+fn reportSlowTests(
+    allocator: Allocator,
+    io: std.Io,
+    config: Config,
+    channel: Channel,
+    state: *std.StringHashMap(i64),
+    api: []const u8,
+) !void {
+    var tickets: std.ArrayList(Issue) = .empty;
+    for (1..image_max_pages + 1) |page| {
+        const url = try allocator.print(
+            "{s}/repos/" ++ main_repo ++ "/issues?labels=quality&state=all&sort=created&direction=desc&per_page={d}&page={d}",
+            .{ api, image_page_size, page },
+        );
+        const body = try githubGet(allocator, channel.zclient.http, config.github_token, url);
+        const issues = try std.json.parseFromSliceLeaky([]const Issue, allocator, body, .{ .ignore_unknown_fields = true });
+        const previous = state.get(slow_issue_key) orelse {
+            // Numbers only grow, so this skips every ticket from before setup.
+            try state.put(slow_issue_key, if (issues.len > 0) issues[0].number else 0);
+            return saveState(allocator, io, config.state_path, state);
+        };
+        for (issues) |issue| {
+            if (issue.number <= previous or issue.pull_request != null) continue;
+            const author = issue.user orelse continue;
+            if (!mem.eql(u8, author.type, "Bot") or !isSlowTestTicket(issue.body orelse continue)) continue;
+            try tickets.append(allocator, issue);
+        }
+        if (issues.len < image_page_size or issues[issues.len - 1].number <= previous) break;
+    } else std.log.warn("only the newest {d} pages of `quality` issues were read for slow tests", .{image_max_pages});
+    // A state file that cannot be written must stop this before it posts, or every run would post again.
+    try saveState(allocator, io, config.state_path, state);
+    while (tickets.pop()) |ticket| {
+        try channel.post(slow_topic, try allocator.print(
+            ":warning: A unit test keeps going over the CPU time limit: [#{d}](https://github.com/" ++ main_repo ++ "/issues/{d})\n{s}",
+            .{ ticket.number, ticket.number, try codeBlock(allocator, ticket.title) },
+        ));
+        try state.put(slow_issue_key, ticket.number);
+        try saveState(allocator, io, config.state_path, state);
+    }
+}
+
+const buildkite_api = "https://api.buildkite.com";
+const merge_pipeline = "orchengine/pipelines/orchengine-merge";
+const merge_topic = "Failed merges";
+const merge_build_key = "failed_merge_build";
+const merge_page_size = 100;
+
+const Build = struct {
+    number: i64,
+    branch: []const u8,
+    message: ?[]const u8 = null,
+    jobs: []const struct {
+        /// Only jobs that run a command have both.
+        name: ?[]const u8 = null,
+        state: ?[]const u8 = null,
+        soft_failed: ?bool = null,
+    },
+};
+
+/// Posts one message for each merge build that failed, oldest first. Merges run
+/// one at a time, so a build never fails after one with a higher number.
+fn reportFailedMerges(
+    allocator: Allocator,
+    io: std.Io,
+    config: Config,
+    channel: Channel,
+    state: *std.StringHashMap(i64),
+    api: []const u8,
+) !void {
+    // Canceled builds have a state of their own.
+    const url = try allocator.print(
+        "{s}/v2/organizations/" ++ merge_pipeline ++ "/builds?state=failed&per_page={d}",
+        .{ api, merge_page_size },
+    );
+    const reply = try getWithToken(allocator, channel.zclient.http, config.buildkite_token, url, &.{});
+    if (reply.status != .ok) {
+        std.log.warn("Buildkite answered HTTP {d}: BUILDKITE_TOKEN needs read_builds", .{@backingInt(reply.status)});
+        return error.BuildkiteHttpStatus;
+    }
+    // Newest first.
+    const builds = try std.json.parseFromSliceLeaky([]const Build, allocator, reply.body, .{ .ignore_unknown_fields = true });
+    const previous = state.get(merge_build_key) orelse {
+        // Establish a baseline without posting failures from before setup.
+        try state.put(merge_build_key, if (builds.len > 0) builds[0].number else 0);
+        return saveState(allocator, io, config.state_path, state);
+    };
+    // A state file that cannot be written must stop this before it posts, or every run would post again.
+    try saveState(allocator, io, config.state_path, state);
+    var index = builds.len;
+    while (index > 0) {
+        index -= 1;
+        const build = builds[index];
+        if (build.number <= previous) continue;
+        try channel.post(merge_topic, try formatFailedMerge(allocator, build));
+        try state.put(merge_build_key, build.number);
+        try saveState(allocator, io, config.state_path, state);
+    }
+}
+
+fn formatFailedMerge(allocator: Allocator, build: Build) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    try text.writer.print("Branch: {s}\n", .{build.branch});
+    var lines = mem.splitScalar(u8, build.message orelse "", '\n');
+    const subject = mem.trim(u8, lines.first(), " \t\r");
+    if (subject.len > 0) try text.writer.print("Commit: {s}\n", .{subject});
+    try text.writer.writeAll("Failed:");
+    var separator: []const u8 = " ";
+    for (build.jobs) |job| {
+        const job_state = job.state orelse continue;
+        if (job.soft_failed orelse false) continue;
+        if (!mem.eql(u8, job_state, "failed") and !mem.eql(u8, job_state, "timed_out")) continue;
+        try text.writer.print("{s}{s}", .{ separator, job.name orelse "a step without a name" });
+        separator = ", ";
+    }
+    if (separator.len == 1) try text.writer.writeAll(" no step; see the build");
+    return allocator.print(
+        ":cross_mark: A merge failed: [build {d}](https://buildkite.com/orchengine/orchengine-merge/builds/{d})\n{s}",
+        .{ build.number, build.number, try codeBlock(allocator, text.written()) },
+    );
+}
+
+const HttpReply = struct { status: std.http.Status, body: []const u8 };
+
+fn getWithToken(allocator: Allocator, client: *std.http.Client, token: []const u8, url: []const u8, headers: []const std.http.Header) !HttpReply {
     const authorization = try mem.concat(allocator, u8, &.{ "Bearer ", token });
     var out: std.Io.Writer.Allocating = .init(allocator);
     const result = try client.fetch(.{
@@ -549,23 +738,33 @@ fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, 
         .method = .GET,
         // Zig replays extra headers across a redirect, which would send the token to another host.
         .redirect_behavior = .not_allowed,
-        .extra_headers = &.{
-            .{ .name = "Authorization", .value = authorization },
-            .{ .name = "Accept", .value = "application/vnd.github+json" },
-            .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
-            .{ .name = "User-Agent", .value = "orchengine-tools" },
-        },
+        .extra_headers = try mem.concat(allocator, std.http.Header, &.{
+            &.{
+                .{ .name = "Authorization", .value = authorization },
+                .{ .name = "User-Agent", .value = "orchengine-tools" },
+            },
+            headers,
+        }),
         .response_writer = &out.writer,
     });
-    if (result.status == .forbidden) {
+    return .{ .status = result.status, .body = out.written() };
+}
+
+fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, url: []const u8) ![]const u8 {
+    if (token.len == 0) return error.MissingGithubToken;
+    const reply = try getWithToken(allocator, client, token, url, &.{
+        .{ .name = "Accept", .value = "application/vnd.github+json" },
+        .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
+    });
+    if (reply.status == .forbidden) {
         std.log.warn("GitHub answered HTTP 403 for {s}: GITHUB_TOKEN needs Contents: read and Issues: read on " ++ main_repo ++ ", or it is rate limited", .{url});
         return error.GithubForbidden;
     }
-    if (result.status != .ok) {
-        std.log.warn("GitHub answered HTTP {d} for {s}", .{ @backingInt(result.status), url });
+    if (reply.status != .ok) {
+        std.log.warn("GitHub answered HTTP {d} for {s}", .{ @backingInt(reply.status), url });
         return error.GithubHttpStatus;
     }
-    return out.written();
+    return reply.body;
 }
 
 fn sawNullValuePanic(allocator: Allocator, io: std.Io, crash: Crash) !bool {
@@ -855,6 +1054,17 @@ const FakeHttp = struct {
 const ImageRun = struct { requests: []const []const u8, err: ?anyerror };
 
 fn runImageReport(allocator: Allocator, state: *std.StringHashMap(i64), state_path: []const u8, replies: []const FakeHttp.Reply) !ImageRun {
+    return runReport(reportCiImage, stream_name, allocator, state, state_path, replies);
+}
+
+fn runReport(
+    comptime report: anytype,
+    stream: []const u8,
+    allocator: Allocator,
+    state: *std.StringHashMap(i64),
+    state_path: []const u8,
+    replies: []const FakeHttp.Reply,
+) !ImageRun {
     const io = std.testing.io;
     var address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var fake: FakeHttp = .{ .allocator = allocator, .server = try address.listen(io, .{}), .replies = replies };
@@ -865,11 +1075,13 @@ fn runImageReport(allocator: Allocator, state: *std.StringHashMap(i64), state_pa
     const config: Config = .{
         .zulip = .{ .server = url, .email = "mock@example.invalid", .api_key = "mock-key" },
         .github_token = "mock-token",
+        .buildkite_token = "mock-buildkite",
         .state_path = state_path,
     };
     const thread = try std.Thread.spawn(.{}, FakeHttp.serve, .{&fake});
     var err: ?anyerror = null;
-    reportCiImage(allocator, io, config, .{ .allocator = allocator, .http = &client, .config = config.zulip }, state, url) catch |e| {
+    const zclient: zulip.Client = .{ .allocator = allocator, .http = &client, .config = config.zulip };
+    report(allocator, io, config, .{ .zclient = zclient, .stream = stream }, state, url) catch |e| {
         err = e;
     };
     fake.done.store(true, .release);
@@ -1017,4 +1229,117 @@ test "a long excerpt keeps both ends and cannot close its code block" {
     try std.testing.expect(mem.find(u8, message, "\n[...]\n") != null);
     try std.testing.expect(std.unicode.utf8ValidateSlice(message));
     try std.testing.expect(message.len < 3500);
+}
+
+test "each new ticket for a slow test is reported once, oldest first" {
+    // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try allocator.print(".zig-cache/tmp/{s}/state.json", .{tmp.sub_path});
+    var state = std.StringHashMap(i64).init(allocator);
+    const marker = "<!-- ci-slow-test " ++ tools_a ++ tools_a[0..24].* ++ " -->";
+    const old: Issue = .{ .number = 40, .title = "Slow test: old", .body = marker, .user = bot };
+
+    // Tickets from before setup are not news.
+    const before = try jsonReply(allocator, &[_]Issue{old});
+    const baseline = try runReport(reportSlowTests, "ci", allocator, &state, path, &.{before});
+    try std.testing.expectEqual(null, baseline.err);
+    try std.testing.expectEqual(@as(usize, 1), baseline.requests.len);
+    try std.testing.expect(mem.startsWith(u8, baseline.requests[0], "GET /repos/thalamihq/orchengine/issues?labels=quality&state=all&"));
+    try std.testing.expectEqual(@as(?i64, 40), state.get(slow_issue_key));
+
+    const after = try jsonReply(allocator, &[_]Issue{
+        .{ .number = 46, .title = "by a person", .body = marker, .user = person },
+        .{ .number = 45, .title = "a pull request", .body = marker, .user = bot, .pull_request = .{ .bool = true } },
+        .{ .number = 44, .title = "no marker", .body = "text\n" ++ marker, .user = bot },
+        .{ .number = 43, .title = "Slow test: ``` @**all**", .body = marker ++ "\r\ntext", .user = bot },
+        .{ .number = 42, .title = "Slow test: first", .body = marker, .user = bot },
+        old,
+    });
+    // The second post fails, so the next run sends only that one.
+    const refused = try runReport(reportSlowTests, "ci", allocator, &state, path, &.{ after, posted, .{ .status = "500 Internal Server Error", .body = "{}" } });
+    try std.testing.expectEqual(error.ZulipHttpStatus, refused.err.?);
+    try std.testing.expect(mem.find(u8, refused.requests[1], "to=ci&topic=Slow+tests&") != null);
+    try std.testing.expect(mem.find(u8, refused.requests[1], "issues%2F42%29") != null);
+    var saved = try loadState(allocator, std.testing.io, path);
+    try std.testing.expectEqual(@as(?i64, 42), saved.get(slow_issue_key));
+    const retried = try runReport(reportSlowTests, "ci", allocator, &saved, path, &.{ after, posted });
+    try std.testing.expectEqual(null, retried.err);
+    try std.testing.expectEqual(@as(usize, 2), retried.requests.len);
+    // The title is inside a fence that it cannot close.
+    try std.testing.expect(mem.find(u8, retried.requests[1], "%60%60%60%60text%0ASlow+test%3A+%60%60%60+%40%2A%2Aall%2A%2A%0A%60%60%60%60") != null);
+    const quiet = try runReport(reportSlowTests, "ci", allocator, &saved, path, &.{after});
+    try std.testing.expectEqual(@as(usize, 1), quiet.requests.len);
+}
+
+test "a slow test ticket on the second page is found" {
+    // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try allocator.print(".zig-cache/tmp/{s}/state.json", .{tmp.sub_path});
+    var state = std.StringHashMap(i64).init(allocator);
+    try state.put(slow_issue_key, 1);
+    const marker = "<!-- ci-slow-test " ++ tools_a ++ tools_a[0..24].* ++ " -->";
+    const full_page = try jsonReply(allocator, &@as([image_page_size]Issue, @splat(.{ .number = 9, .user = person })));
+    const last_page = try jsonReply(allocator, &[_]Issue{.{ .number = 2, .title = "t", .body = marker, .user = bot }});
+    const run_result = try runReport(reportSlowTests, "ci", allocator, &state, path, &.{ full_page, last_page, posted });
+    try std.testing.expectEqual(null, run_result.err);
+    try std.testing.expectEqual(@as(usize, 3), run_result.requests.len);
+    try std.testing.expect(mem.find(u8, run_result.requests[1], "&page=2 ") != null);
+}
+
+test "each failed merge is reported once, with the steps that failed" {
+    // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try allocator.print(".zig-cache/tmp/{s}/state.json", .{tmp.sub_path});
+    var state = std.StringHashMap(i64).init(allocator);
+    const old =
+        \\{"number":58,"branch":"old","message":"old","jobs":[]}
+    ;
+    const baseline = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{.{ .body = "[" ++ old ++ "]" }});
+    try std.testing.expectEqual(null, baseline.err);
+    try std.testing.expectEqual(@as(usize, 1), baseline.requests.len);
+    try std.testing.expect(mem.startsWith(u8, baseline.requests[0], "GET /v2/organizations/orchengine/pipelines/orchengine-merge/builds?state=failed&"));
+    try std.testing.expect(mem.find(u8, baseline.requests[0], "Bearer mock-buildkite") != null);
+
+    const builds: FakeHttp.Reply = .{ .body =
+        \\[{"number":62,"branch":"ticket/2","message":null,"jobs":[{"type":"waiter"}]},
+        \\ {"number":61,"branch":"ticket/1-a","message":"Fix @**all**\n\nmore","jobs":[
+        \\  {"name":"Setup","state":"failed","soft_failed":true},{"name":"Lint","state":"passed","soft_failed":false},
+        \\  {"name":"Zig tests","state":"failed","soft_failed":false},{"name":"TSan","state":"timed_out"},
+        \\  {"name":"Merge into main","state":"waiting_failed"}]},
+    ++ old ++ "]" };
+    const reported = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{ builds, posted, posted });
+    try std.testing.expectEqual(null, reported.err);
+    try std.testing.expectEqual(@as(usize, 3), reported.requests.len);
+    try std.testing.expect(mem.find(u8, reported.requests[1], "to=ci&topic=Failed+merges&") != null);
+    try std.testing.expect(mem.find(u8, reported.requests[1], "builds%2F61%29%0A%60%60%60text%0ABranch%3A+ticket%2F1-a%0ACommit%3A+Fix+%40%2A%2Aall%2A%2A%0AFailed%3A+Zig+tests%2C+TSan%0A%60%60%60") != null);
+    try std.testing.expect(mem.find(u8, reported.requests[2], "builds%2F62%29") != null);
+    try std.testing.expect(mem.find(u8, reported.requests[2], "no+step") != null);
+    const quiet = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{builds});
+    try std.testing.expectEqual(@as(usize, 1), quiet.requests.len);
+
+    const refused = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{.{ .status = "401 Unauthorized", .body = "{}" }});
+    try std.testing.expectEqual(error.BuildkiteHttpStatus, refused.err.?);
+}
+
+test "the CI bot needs both of its settings" {
+    const base: zulip.Config = .{ .server = "https://z.invalid", .email = "health", .api_key = "k1" };
+    try std.testing.expectEqual(null, try parseCiZulip(base, "", ""));
+    try std.testing.expectError(error.MissingCiZulipApiKey, parseCiZulip(base, "ci", ""));
+    try std.testing.expectError(error.MissingCiZulipEmail, parseCiZulip(base, "", "k2"));
+    const ci = (try parseCiZulip(base, "ci", "k2")).?;
+    try std.testing.expectEqualStrings("https://z.invalid", ci.server);
+    try std.testing.expectEqualStrings("ci", ci.email);
+    try std.testing.expectEqualStrings("k2", ci.api_key);
 }

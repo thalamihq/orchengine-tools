@@ -579,6 +579,10 @@ Posts the health of the other workers to the `Pulse` topic of the
 build passes with the newest `orchengine-tools` (topic `CI image`).
 `src/health_worker.zig` describes the rules.
 
+With a CI bot in its settings, the last two go to the `ci` stream instead, along
+with new tickets for slow tests (topic `Slow tests`) and merge builds that failed
+(topic `Failed merges`). The bot must be subscribed to `ci`.
+
 Build it from `main`:
 
 ```bash
@@ -595,6 +599,11 @@ GITHUB_TOKEN=
 ZULIP_SERVER=
 ZULIP_EMAIL=
 ZULIP_API_KEY=
+# Optional: the bot that posts to `ci`, on the same server.
+CI_ZULIP_EMAIL=
+CI_ZULIP_API_KEY=
+# Optional: Buildkite API token with only read_builds, for `Failed merges`.
+BUILDKITE_TOKEN=
 ```
 
 A systemd user timer runs it every 5 minutes. The state is in
