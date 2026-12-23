@@ -3,6 +3,7 @@ const mem = std.mem;
 
 test {
     _ = @import("analyze.zig");
+    _ = @import("architecture.zig");
     _ = @import("check.zig");
     _ = @import("config.zig");
     _ = @import("diff.zig");

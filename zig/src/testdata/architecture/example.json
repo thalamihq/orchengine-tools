@@ -1,0 +1,54 @@
+{
+  "project_rules": { "architecture": "error" },
+  "architecture": {
+    "include": ["src"],
+    "layers": [
+      {
+        "name": "core",
+        "paths": ["src/core.zig", "src/core"],
+        "imports": ["core"],
+        "modules": { "allow": ["clock"] }
+      },
+      {
+        "name": "clients",
+        "paths": ["src/clients"],
+        "imports": ["clients", { "layer": "core", "only": ["src/core/http.zig"] }],
+        "modules": { "allow": ["http"] }
+      },
+      {
+        "name": "plugins",
+        "paths": ["src/plugins"],
+        "imports": ["core", "clients", "plugins"],
+        "modules": { "allow": ["api", "client_*", "plugin_*"] }
+      },
+      {
+        "name": "host",
+        "paths": ["src/app/host"],
+        "imports": ["core", "host", "app"],
+        "modules": { "deny": ["registry", "plugin_*"] }
+      },
+      {
+        "name": "app",
+        "paths": ["src/app"],
+        "imports": ["core", "clients", "plugins", "host", "app"],
+        "modules": { "deny": ["assets"] }
+      },
+      { "name": "ui", "paths": ["src/ui"], "imports": "*", "modules": "*" }
+    ],
+    "groups": [
+      {
+        "name": "pure-plugins",
+        "files": ["src/plugins/pure"],
+        "deny_modules": ["client_*", "plugin_*"],
+        "deny_paths": ["src/clients", "src/plugins/remote.zig", "src/plugins/remote"]
+      }
+    ]
+  },
+  "suppressions": [
+    {
+      "rule": "architecture",
+      "key": "src/plugins/entry.zig:registry",
+      "reason": "the entry point is compiled with the registry"
+    }
+  ]
+}

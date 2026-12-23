@@ -156,7 +156,76 @@ pub const Config = struct {
     /// Null means the rule is off.
     project_rule_severities: std.StringHashMapUnmanaged(?Severity) = .empty,
     suppressions: std.ArrayList(Suppression) = .empty,
+    /// Layer import rules checked by the `architecture` project rule; null
+    /// when `zigdepends.json` has no `architecture` section.
+    architecture: ?Architecture = null,
 };
+
+/// Layer import rules from the `architecture` section of `zigdepends.json`.
+/// Paths are `pathMatches` patterns relative to the project root.
+pub const Architecture = struct {
+    /// Files the rule checks; empty means every analysed file.
+    include: []const []const u8 = &.{},
+    /// Files the rule skips, even when `include` matches them.
+    exclude: []const []const u8 = &.{},
+    /// In order: a file belongs to the first layer whose paths match it.
+    layers: []const Layer = &.{},
+    /// Narrower rules that apply on top of the layer rules.
+    groups: []const Group = &.{},
+
+    pub const Layer = struct {
+        name: []const u8,
+        paths: []const []const u8,
+        /// Layers this layer may import by relative path; null means any
+        /// path, in a layer or not.
+        imports: ?[]const LayerImport,
+        modules: Modules,
+    };
+
+    pub const LayerImport = struct {
+        /// Index into `layers`.
+        layer: u32,
+        /// When non-empty, only these paths of the target layer.
+        only: []const []const u8 = &.{},
+    };
+
+    /// Named modules (`@import("name")`) a layer may use. `std` and
+    /// `builtin` are always allowed. Entries are names or globs such as
+    /// `client_*`.
+    pub const Modules = union(enum) {
+        any,
+        allow: []const []const u8,
+        deny: []const []const u8,
+    };
+
+    /// Files matching `files` may not import the denied modules or paths,
+    /// whatever their layer allows.
+    pub const Group = struct {
+        name: []const u8,
+        files: []const []const u8,
+        deny_modules: []const []const u8 = &.{},
+        deny_paths: []const []const u8 = &.{},
+    };
+
+    pub fn layerOf(self: Architecture, rel_path: []const u8) ?u32 {
+        for (self.layers, 0..) |layer, i| {
+            if (matchesAnyPath(layer.paths, rel_path)) return @intCast(i);
+        }
+        return null;
+    }
+
+    pub fn coversFile(self: Architecture, rel_path: []const u8) bool {
+        if (self.include.len > 0 and !matchesAnyPath(self.include, rel_path)) return false;
+        return !matchesAnyPath(self.exclude, rel_path);
+    }
+};
+
+pub fn matchesAnyPath(patterns: []const []const u8, rel_path: []const u8) bool {
+    for (patterns) |pattern| {
+        if (pathMatches(pattern, rel_path)) return true;
+    }
+    return false;
+}
 
 pub const SkippedFile = struct {
     path: []const u8,
@@ -170,6 +239,9 @@ pub const Import = struct {
     /// (`const a = @import("x.zig"); const b = @import("x.zig");`).
     extra_aliases: []const []const u8 = &.{},
     line: u32,
+    /// Lowest line of every declaration merged into this import; `line`
+    /// stays the line of the declaration that keeps the alias.
+    first_line: u32 = std.math.maxInt(u32),
     /// Byte offset of the `@import` call, used to tell whether the declaration
     /// itself lives inside a test.
     offset: u32 = 0,
@@ -448,7 +520,11 @@ pub const Model = struct {
 
     /// The configured severity of a project rule, or null when it is off.
     pub fn projectSeverity(self: *const Model, rule_id: []const u8) ?Severity {
-        return self.config.project_rule_severities.get(rule_id) orelse .warning;
+        if (self.config.project_rule_severities.get(rule_id)) |severity| return severity;
+        // Added after `orchengine` started taking new versions on its own, so
+        // it stays off until a project lists it.
+        if (mem.eql(u8, rule_id, "architecture")) return null;
+        return .warning;
     }
 
     pub fn isTestRoot(self: *const Model, rel_path: []const u8) bool {

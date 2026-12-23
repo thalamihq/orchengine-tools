@@ -321,13 +321,83 @@ Stable project rule IDs:
 - `architecture`
 - `test-only-import`
 
-All of them are implemented except `architecture`, which is schema-ready for
-its rule ticket: config accepts it, but it produces no findings.
 `project_rules` sets each rule's severity (`error`, `warning`, `note`), or
 switches it `off` so it reports nothing. A rule that is not listed is a
-`warning`; a new rule must instead default to off in `Model.projectSeverity`,
-because `orchengine` cannot list it before its CI has the new version. Unknown
-IDs are rejected.
+`warning`, except `architecture`, which is off. A new rule must also default to
+off in `Model.projectSeverity`, because `orchengine` cannot list it before its
+CI has the new version. Unknown IDs are rejected.
+
+`architecture` checks layer import rules from the `architecture` section. It is
+off by default. When its severity is `error`, a missing section is reported, so
+misspelling the section's key cannot disable it.
+
+```json
+"architecture": {
+  "include": ["src"],
+  "exclude": ["src/vendored"],
+  "layers": [
+    {
+      "name": "core",
+      "paths": ["src/core.zig", "src/core"],
+      "imports": ["core"],
+      "modules": { "allow": ["clock"] }
+    },
+    {
+      "name": "plugins",
+      "paths": ["src/plugins"],
+      "imports": ["plugins", { "layer": "core", "only": ["src/core/http.zig"] }],
+      "modules": { "allow": ["api", "client_*"] }
+    },
+    {
+      "name": "app",
+      "paths": ["src/app"],
+      "imports": ["core", "plugins", "app"],
+      "modules": { "deny": ["assets"] }
+    },
+    { "name": "ui", "paths": ["src/ui"], "imports": "*", "modules": "*" }
+  ],
+  "groups": [
+    {
+      "name": "pure-plugins",
+      "files": ["src/plugins/pure"],
+      "deny_modules": ["client_*"],
+      "deny_paths": ["src/plugins/remote"]
+    }
+  ]
+}
+```
+
+- `include` and `exclude` choose the files the rule checks; without `include`
+  it checks every analysed file. Paths use the same patterns as `exclude`: a
+  plain path matches that file or everything below that directory, and `*`
+  is a glob that also crosses directories. They are relative to the analysed
+  path, so run zigdepends on the project root.
+- `layers` are matched in order, and a file belongs to the first layer whose
+  `paths` match it, so list a narrower layer before a wider one. A checked file
+  in no layer is reported.
+- `imports` lists the layers a layer may import by path. Relative imports
+  resolve against the importing file; the target's layer must be listed, and a
+  target in no layer is rejected. `{"layer": "...", "only": [...]}` allows only
+  some files of that layer. `"*"` allows every path, in a layer or not.
+- `modules` limits named imports (`@import("name")`) with an `allow` or a
+  `deny` list of names or globs such as `client_*`; `"*"` allows every module.
+  `std` and `builtin` are always allowed.
+- `groups` add limits for the files matching `files`, whatever their layer
+  allows: `deny_modules` and `deny_paths` reject a named import or a resolved
+  path. A pattern that matches no file is not reported.
+- An import is a path when it ends in `.zig` or `.zon` or has a `/`, and a
+  module otherwise. An import written with string escapes is rejected.
+- `name`, `paths`, `imports`, and `modules` are required on every layer, an
+  unknown layer name or key is rejected, and a group needs a deny list, so a
+  mistake there fails config loading. When `include` and `exclude` leave no
+  analysed file to check, or a checked file does not parse, that is reported.
+
+Each forbidden import is reported once per file, at its first line, with the
+layer and the rule it breaks, for example
+`src/core/events.zig:3: error [architecture] layer 'core' may not import
+"../app/storage.zig": src/app/storage.zig is in layer 'app', which layer 'core'
+may not import`. An allowed exception for one file and one
+import is a suppression with the key `<file>:<import>`.
 
 `module-cycle` aggregates resolved imports between top-level facades/modules and
 reports SCC cycles such as `editor, workflowlower`. It is advisory by default:
@@ -363,7 +433,10 @@ stable identity of the finding, with parts of a cycle key joined by `,`:
 - `call-cycle` — the members as `<file>:<name>` (`<file>:<Type>.<name>` for
   methods), sorted by file and then name;
 - `uncalled-private-function` — `<file>:<name>`;
-- `test-only-import` — `<file>:<alias>`, or `<file>:<raw>` for a direct import.
+- `test-only-import` — `<file>:<alias>`, or `<file>:<raw>` for a direct import;
+- `architecture` — `<file>:<import>` as written, `<file>` for a file in no
+  layer, `<file>:<parse>` for a file that does not parse, or `zigdepends.json`
+  when there is nothing to check.
 
 Unknown rules, missing keys, and missing reasons fail config loading before
 analysis.
