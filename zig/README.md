@@ -599,7 +599,8 @@ GITHUB_TOKEN=
 ZULIP_SERVER=
 ZULIP_EMAIL=
 ZULIP_API_KEY=
-# Optional: the bot that posts to `ci`, on the same server.
+# Optional: the bot that posts to `ci`, on the same server. Set both or neither:
+# with only one, the worker does not start.
 CI_ZULIP_EMAIL=
 CI_ZULIP_API_KEY=
 # Optional: Buildkite API token with only read_builds, for `Failed merges`.
