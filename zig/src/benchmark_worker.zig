@@ -99,6 +99,9 @@ const results_string_len_max = 300;
 const results_depth_max = 6;
 /// Settled attempts remembered; the run listing only reaches 20 runs back.
 const attempts_kept = 50;
+/// Sent as the request's own User-Agent: added as an extra header it would
+/// follow the client's default one, which the job log storage refuses.
+const worker_user_agent = "benchmark-worker";
 /// Results must be timestamped within the run's lifetime, give or take this.
 const run_timestamp_slack_sec: i64 = 5 * 60;
 /// Zulip topic of refusal and publish-failure notices.
@@ -484,11 +487,11 @@ fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, 
         // extra_headers: privileged_headers are never serialized by the
         // pinned client and would send the request unauthenticated.
         .redirect_behavior = .not_allowed,
+        .headers = .{ .user_agent = .{ .override = worker_user_agent } },
         .extra_headers = &.{
             .{ .name = "Authorization", .value = authorization },
             .{ .name = "Accept", .value = accept },
             .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
-            .{ .name = "User-Agent", .value = "benchmark-worker" },
         },
         .response_writer = &out.writer,
     });
@@ -1399,7 +1402,6 @@ fn commitHistory(ctx: Ctx, bytes: []const u8, sha: []const u8, run_id: i64) ![]c
         .{ .name = "Accept", .value = github_json_accept },
         .{ .name = "Content-Type", .value = "application/json" },
         .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
-        .{ .name = "User-Agent", .value = "benchmark-worker" },
     };
     const reply = try httpRequest(allocator, ctx.client, .PUT, benchmarks_contents_url ++ history_path, &headers, payload, 4 * 1024 * 1024);
     if (reply.status == 409 or reply.status == 422) return error.HistoryConflict;
@@ -1474,6 +1476,7 @@ fn httpRequest(
 ) !Reply {
     var req = try client.request(method, try std.Uri.parse(url), .{
         .redirect_behavior = .unhandled,
+        .headers = .{ .user_agent = .{ .override = worker_user_agent } },
         .extra_headers = headers,
     });
     defer req.deinit();
@@ -1528,7 +1531,6 @@ fn githubDownload(allocator: Allocator, client: *std.http.Client, token: []const
         .{ .name = "Authorization", .value = authorization },
         .{ .name = "Accept", .value = github_json_accept },
         .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
-        .{ .name = "User-Agent", .value = "benchmark-worker" },
     };
     const first = try httpRequest(allocator, client, .GET, url, &api_headers, null, body_max);
     if (first.status == 404 or first.status == 410) return error.DownloadGone;
@@ -1540,8 +1542,7 @@ fn githubDownload(allocator: Allocator, client: *std.http.Client, token: []const
     const from = try std.Uri.parse(url);
     const to = std.Uri.parse(location) catch return error.UnsafeRedirect;
     if (to.host == null or !std.ascii.eqlIgnoreCase(from.scheme, to.scheme)) return error.UnsafeRedirect;
-    const storage_headers = [_]std.http.Header{.{ .name = "User-Agent", .value = "benchmark-worker" }};
-    const second = try httpRequest(allocator, client, .GET, location, &storage_headers, null, body_max);
+    const second = try httpRequest(allocator, client, .GET, location, &.{}, null, body_max);
     if (second.status == 404 or second.status == 410) return error.DownloadGone;
     if (second.status < 200 or second.status >= 300) {
         std.log.warn("download from the redirect target failed with HTTP status {d}", .{second.status});
@@ -2664,6 +2665,12 @@ test "githubDownload follows the redirect once, without the Authorization header
     try testing.expect(mem.startsWith(u8, second, "GET /blob/log.txt?sig=abc "));
     try testing.expect(mem.find(u8, second, "Authorization") == null);
     try testing.expect(mem.find(u8, second, "mock-token-123") == null);
+    // The log storage answers 400 to a request with two User-Agent lines.
+    for ([_][]const u8{ mock.request_buf[0..mock.request_len], second }) |request| {
+        const lowered = try std.ascii.allocLowerString(alloc, request);
+        try testing.expectEqual(@as(usize, 1), mem.count(u8, lowered, "\r\nuser-agent:"));
+        try testing.expect(std.ascii.findIgnoreCase(request, "\r\nuser-agent: " ++ worker_user_agent ++ "\r\n") != null);
+    }
 }
 
 test "githubDownload refuses a redirect that changes the scheme and caps the body" {
