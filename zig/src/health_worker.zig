@@ -473,6 +473,11 @@ fn reportCiImage(
     api: []const u8,
 ) !void {
     const latest = try readImageState(allocator, zclient.http, config.github_token, api) orelse return;
+    // Issue numbers only grow. An older one is found only when the posted one was
+    // deleted or lost its label, and says nothing about the build now.
+    if (state.get(image_issue_key)) |posted_issue| {
+        if (latest.issue < posted_issue) return;
+    }
     const failure_posted = state.get(image_failed_key) == 1;
     if (latest.marker.failed) {
         if (failure_posted and state.get(image_issue_key) == latest.issue) return;
@@ -964,6 +969,11 @@ test "the CI image is reported once per change of state, from the bot's own post
     const reopened = try runImageReport(allocator, &state, path, &.{ newer, .{ .body = "[]" }, posted });
     try std.testing.expectEqual(@as(usize, 3), reopened.requests.len);
     try std.testing.expectEqual(@as(?i64, 30), state.get(image_issue_key));
+
+    // Without that issue in the list, an older one says nothing.
+    const unlabelled = try runImageReport(allocator, &state, path, &.{ issues, recovered });
+    try std.testing.expectEqual(@as(usize, 2), unlabelled.requests.len);
+    try std.testing.expectEqual(@as(?i64, 1), state.get(image_failed_key));
 }
 
 test "an issue that recovered before it was seen is not reported" {
