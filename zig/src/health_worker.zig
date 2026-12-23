@@ -9,10 +9,21 @@
 //! also get incident messages in a separate PR worker crashes topic, and
 //! so does every change of orchengine's `main` that Buildkite did not make.
 //!
+//! The `CI image` topic reports whether the nightly CI image build passes with
+//! the newest orchengine-tools. The image builder records that in orchengine: an
+//! issue labelled `tooling` whose body starts with the line
+//! `<!-- ci-image-tools state=failed tools=<40 hex> -->`, and later comments
+//! whose first line says `state=failed` or `state=recovered`. Only issues
+//! written by a GitHub App bot count, and only comments by that same bot. The
+//! newest such issue, open or closed, gives the state. One message is posted
+//! when the tools start to fail, one when they pass again, and one for a new
+//! failure issue.
+//!
 //! Checks are deterministic `systemctl --user show` queries; no LLM step.
 //! Configuration comes from the environment:
 //!   ZULIP_SERVER, ZULIP_EMAIL, ZULIP_API_KEY
-//!   GITHUB_TOKEN: reads the contents of thalamihq/orchengine
+//!   GITHUB_TOKEN: a token for thalamihq/orchengine with Contents: read and
+//!   Issues: read
 //! Flags: --check-only (print reports, post/edit nothing)
 
 const std = @import("std");
@@ -94,9 +105,12 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     // Last, so that a GitHub request that hangs cannot hold back the reports and errors above.
     const main_report = reportMainChanges(allocator, io, config, zclient, &state);
     main_report catch |err| std.log.err("could not check the changes of main: {t}", .{err});
+    const image_report = reportCiImage(allocator, io, config, zclient, &state, github_api);
+    image_report catch |err| std.log.err("could not report the CI image: {t}", .{err});
     try crash_report;
     try pulse_report;
     try main_report;
+    try image_report;
 }
 
 fn updatePulse(
@@ -352,6 +366,175 @@ fn formatMainChange(allocator: Allocator, activity: Activity) !?[]const u8 {
     );
 }
 
+const github_api = "https://api.github.com";
+const image_topic = "CI image";
+const image_issue_key = "ci_image_issue";
+/// 1 after a failure message, 0 after a recovery message.
+const image_failed_key = "ci_image_failed";
+const image_page_size = 100;
+const image_max_pages = 10;
+/// Bytes of the excerpt kept from the start and, mostly the log, from the end.
+/// With the longest fence they can need, the message stays under Zulip's 10000.
+const excerpt_head = 800;
+const excerpt_tail = 2200;
+
+const Author = struct { id: i64, type: []const u8 };
+
+const Issue = struct {
+    number: i64,
+    body: ?[]const u8 = null,
+    user: ?Author = null,
+    /// The issues list also returns pull requests, which have this field.
+    pull_request: ?std.json.Value = null,
+};
+
+const Comment = struct { body: ?[]const u8 = null, user: ?Author = null };
+
+const ImageMarker = struct { failed: bool, tools: []const u8 };
+
+/// The newest state the image builder recorded, and the text that recorded it.
+const ImageState = struct { issue: i64, marker: ImageMarker, body: []const u8 };
+
+/// The marker on the first line of `body`, or null.
+fn parseImageMarker(body: []const u8) ?ImageMarker {
+    var lines = mem.splitScalar(u8, body, '\n');
+    const line = mem.trimEnd(u8, lines.first(), " \r");
+    const rest = mem.cutPrefix(u8, line, "<!-- ci-image-tools state=") orelse return null;
+    const fields = mem.cutSuffix(u8, rest, " -->") orelse return null;
+    const state, const tools = mem.cut(u8, fields, " tools=") orelse return null;
+    const failed = mem.eql(u8, state, "failed");
+    if (!failed and !mem.eql(u8, state, "recovered")) return null;
+    if (tools.len != 40 or !allHex(tools)) return null;
+    return .{ .failed = failed, .tools = tools };
+}
+
+/// Null when the image builder has never recorded a failure.
+fn readImageState(allocator: Allocator, client: *std.http.Client, token: []const u8, api: []const u8) !?ImageState {
+    for (1..image_max_pages + 1) |page| {
+        const url = try allocator.print(
+            "{s}/repos/" ++ main_repo ++ "/issues?labels=tooling&state=all&sort=created&direction=desc&per_page={d}&page={d}",
+            .{ api, image_page_size, page },
+        );
+        const body = try githubGet(allocator, client, token, url);
+        const issues = try std.json.parseFromSliceLeaky([]const Issue, allocator, body, .{ .ignore_unknown_fields = true });
+        for (issues) |issue| {
+            if (issue.pull_request != null) continue;
+            const author = issue.user orelse continue;
+            if (!mem.eql(u8, author.type, "Bot")) continue;
+            const text = issue.body orelse continue;
+            const marker = parseImageMarker(text) orelse continue;
+            if (!marker.failed) continue;
+            const opened: ImageState = .{ .issue = issue.number, .marker = marker, .body = text };
+            return try applyComments(allocator, client, token, api, author.id, opened);
+        }
+        if (issues.len < image_page_size) return null;
+    }
+    std.log.warn("no CI image issue in the newest {d} pages of `tooling` issues", .{image_max_pages});
+    return null;
+}
+
+/// Comments come oldest first, so the last marker of the issue's author wins.
+fn applyComments(
+    allocator: Allocator,
+    client: *std.http.Client,
+    token: []const u8,
+    api: []const u8,
+    author_id: i64,
+    opened: ImageState,
+) !ImageState {
+    var latest = opened;
+    var page: usize = 1;
+    while (true) : (page += 1) {
+        const url = try allocator.print(
+            "{s}/repos/" ++ main_repo ++ "/issues/{d}/comments?per_page={d}&page={d}",
+            .{ api, opened.issue, image_page_size, page },
+        );
+        const body = try githubGet(allocator, client, token, url);
+        const comments = try std.json.parseFromSliceLeaky([]const Comment, allocator, body, .{ .ignore_unknown_fields = true });
+        for (comments) |comment| {
+            const author = comment.user orelse continue;
+            if (author.id != author_id) continue;
+            const text = comment.body orelse continue;
+            const marker = parseImageMarker(text) orelse continue;
+            latest.marker = marker;
+            latest.body = text;
+        }
+        if (comments.len < image_page_size) return latest;
+    }
+}
+
+/// Posts when the tools start to fail or pass again, and for a new failure issue.
+fn reportCiImage(
+    allocator: Allocator,
+    io: std.Io,
+    config: Config,
+    zclient: zulip.Client,
+    state: *std.StringHashMap(i64),
+    api: []const u8,
+) !void {
+    const latest = try readImageState(allocator, zclient.http, config.github_token, api) orelse return;
+    const failure_posted = state.get(image_failed_key) == 1;
+    if (latest.marker.failed) {
+        if (failure_posted and state.get(image_issue_key) == latest.issue) return;
+    } else if (!failure_posted) {
+        return;
+    }
+    // A state file that cannot be written must stop this before it posts, or every run would post again.
+    try saveState(allocator, io, config.state_path, state);
+    _ = try zclient.postMessage(stream_name, image_topic, try formatImageMessage(allocator, latest));
+    // Recorded only after Zulip accepts the message, so a failed post is retried.
+    try state.put(image_issue_key, latest.issue);
+    try state.put(image_failed_key, @intFromBool(latest.marker.failed));
+    try saveState(allocator, io, config.state_path, state);
+}
+
+fn formatImageMessage(allocator: Allocator, latest: ImageState) ![]const u8 {
+    const link = try allocator.print("[#{d}](https://github.com/" ++ main_repo ++ "/issues/{d})", .{ latest.issue, latest.issue });
+    if (!latest.marker.failed) {
+        return allocator.print(
+            ":check: The CI image build passes again with `orchengine-tools` `{s}`: {s}",
+            .{ latest.marker.tools, link },
+        );
+    }
+    const headline = try allocator.print(
+        ":warning: The CI image build failed with `orchengine-tools` `{s}`: {s}",
+        .{ latest.marker.tools, link },
+    );
+    const excerpt = try formatExcerpt(allocator, latest.body);
+    if (excerpt.len == 0) return headline;
+    // Zulip reads nothing inside a code block, so the text cannot mention anyone.
+    // A fence longer than every run of backticks in the text cannot be closed by it.
+    const fence = try allocator.alloc(u8, @max(3, longestRun(excerpt, '`') + 1));
+    @memset(fence, '`');
+    return allocator.print("{s}\n{s}text\n{s}\n{s}", .{ headline, fence, excerpt, fence });
+}
+
+/// The text after the marker line, without its middle when it is long.
+fn formatExcerpt(allocator: Allocator, body: []const u8) ![]const u8 {
+    const marker_end = mem.findScalar(u8, body, '\n') orelse return "";
+    const text = mem.trim(u8, body[marker_end + 1 ..], " \t\r\n");
+    if (text.len <= excerpt_head + excerpt_tail) return text;
+    var head_end: usize = excerpt_head;
+    while (head_end > 0 and isUtf8Continuation(text[head_end])) head_end -= 1;
+    var tail_start = text.len - excerpt_tail;
+    while (tail_start < text.len and isUtf8Continuation(text[tail_start])) tail_start += 1;
+    return mem.concat(allocator, u8, &.{ text[0..head_end], "\n[...]\n", text[tail_start..] });
+}
+
+fn isUtf8Continuation(byte: u8) bool {
+    return byte & 0xc0 == 0x80;
+}
+
+fn longestRun(text: []const u8, wanted: u8) usize {
+    var longest: usize = 0;
+    var current: usize = 0;
+    for (text) |byte| {
+        current = if (byte == wanted) current + 1 else 0;
+        longest = @max(longest, current);
+    }
+    return longest;
+}
+
 fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, url: []const u8) ![]const u8 {
     if (token.len == 0) return error.MissingGithubToken;
     const authorization = try mem.concat(allocator, u8, &.{ "Bearer ", token });
@@ -369,8 +552,12 @@ fn githubGet(allocator: Allocator, client: *std.http.Client, token: []const u8, 
         },
         .response_writer = &out.writer,
     });
+    if (result.status == .forbidden) {
+        std.log.warn("GitHub answered HTTP 403 for {s}: GITHUB_TOKEN needs Contents: read and Issues: read on " ++ main_repo ++ ", or it is rate limited", .{url});
+        return error.GithubForbidden;
+    }
     if (result.status != .ok) {
-        std.log.err("GitHub answered HTTP {d}", .{@backingInt(result.status)});
+        std.log.warn("GitHub answered HTTP {d} for {s}", .{ @backingInt(result.status), url });
         return error.GithubHttpStatus;
     }
     return out.written();
@@ -599,4 +786,225 @@ test "a full page that starts after the last reported change misses some" {
     try std.testing.expect(missesOlderChanges(&page, 900));
     try std.testing.expect(!missesOlderChanges(&page, 901));
     try std.testing.expect(!missesOlderChanges(page[0..50], 900));
+}
+
+const tools_a: [40]u8 = @splat('a');
+const tools_b: [40]u8 = @splat('b');
+const failed_marker = "<!-- ci-image-tools state=failed tools=" ++ tools_a ++ " -->";
+const recovered_marker = "<!-- ci-image-tools state=recovered tools=" ++ tools_b ++ " -->";
+
+/// Answers one scripted response per connection, for GitHub and Zulip alike.
+const FakeHttp = struct {
+    const Reply = struct { status: []const u8 = "200 OK", body: []const u8 };
+
+    allocator: Allocator,
+    server: std.Io.net.Server,
+    replies: []const Reply,
+    requests: std.ArrayList([]const u8) = .empty,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn serve(self: *FakeHttp) void {
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        defer threaded.deinit();
+        const io = threaded.io();
+        while (true) {
+            var fds = [_]std.posix.pollfd{.{ .fd = self.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&fds, 20) catch return;
+            if (ready == 0) {
+                if (self.done.load(.acquire)) return;
+                continue;
+            }
+            self.answer(io) catch return;
+        }
+    }
+
+    fn answer(self: *FakeHttp, io: std.Io) !void {
+        var stream = try self.server.accept(io);
+        defer stream.close(io);
+        var buf: [32 * 1024]u8 = undefined;
+        var total: usize = 0;
+        while (total < buf.len) {
+            var data = [_][]u8{buf[total..]};
+            const n = try stream.read(io, data[0..]);
+            if (n == 0) break;
+            total += n;
+            const end = mem.find(u8, buf[0..total], "\r\n\r\n") orelse continue;
+            var length: usize = 0;
+            var headers = mem.splitSequence(u8, buf[0..end], "\r\n");
+            while (headers.next()) |header| {
+                const name, const value = mem.cut(u8, header, ": ") orelse continue;
+                if (std.ascii.eqlIgnoreCase(name, "content-length")) length = try std.fmt.parseInt(usize, value, 10);
+            }
+            if (total >= end + 4 + length) break;
+        }
+        const index = self.requests.items.len;
+        try self.requests.append(self.allocator, try self.allocator.dupe(u8, buf[0..total]));
+        const reply: Reply = if (index < self.replies.len) self.replies[index] else .{ .status = "500 Unscripted", .body = "{}" };
+        var writer = stream.writer(io, &.{});
+        try writer.interface.print("HTTP/1.1 {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ reply.status, reply.body.len, reply.body });
+        try writer.interface.flush();
+        try stream.shutdown(io, .send);
+    }
+};
+
+const ImageRun = struct { requests: []const []const u8, err: ?anyerror };
+
+fn runImageReport(allocator: Allocator, state: *std.StringHashMap(i64), state_path: []const u8, replies: []const FakeHttp.Reply) !ImageRun {
+    const io = std.testing.io;
+    var address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var fake: FakeHttp = .{ .allocator = allocator, .server = try address.listen(io, .{}), .replies = replies };
+    defer fake.server.deinit(io);
+    const url = try allocator.print("http://127.0.0.1:{d}", .{fake.server.socket.address.getPort()});
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+    const config: Config = .{
+        .zulip = .{ .server = url, .email = "mock@example.invalid", .api_key = "mock-key" },
+        .github_token = "mock-token",
+        .state_path = state_path,
+    };
+    const thread = try std.Thread.spawn(.{}, FakeHttp.serve, .{&fake});
+    var err: ?anyerror = null;
+    reportCiImage(allocator, io, config, .{ .allocator = allocator, .http = &client, .config = config.zulip }, state, url) catch |e| {
+        err = e;
+    };
+    fake.done.store(true, .release);
+    thread.join();
+    return .{ .requests = fake.requests.items, .err = err };
+}
+
+const bot: Author = .{ .id = 7, .type = "Bot" };
+const other_bot: Author = .{ .id = 8, .type = "Bot" };
+const person: Author = .{ .id = 9, .type = "User" };
+const posted: FakeHttp.Reply = .{ .body = "{\"result\":\"success\",\"msg\":\"\",\"id\":1}" };
+
+fn jsonReply(allocator: Allocator, value: anytype) !FakeHttp.Reply {
+    return .{ .body = try std.json.Stringify.valueAlloc(allocator, value, .{}) };
+}
+
+test "parseImageMarker reads only an exact first line" {
+    try std.testing.expect(parseImageMarker(failed_marker ++ "\r\nlog").?.failed);
+    try std.testing.expect(!parseImageMarker(recovered_marker).?.failed);
+    try std.testing.expectEqualStrings(&tools_b, parseImageMarker(recovered_marker).?.tools);
+    try std.testing.expect(parseImageMarker("text\n" ++ failed_marker) == null);
+    try std.testing.expect(parseImageMarker("> " ++ failed_marker) == null);
+    try std.testing.expect(parseImageMarker("<!-- ci-image-tools state=failed tools=abc -->") == null);
+    try std.testing.expect(parseImageMarker("<!-- ci-image-tools state=other tools=" ++ tools_a ++ " -->") == null);
+}
+
+test "the CI image is reported once per change of state, from the bot's own posts only" {
+    // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try allocator.print(".zig-cache/tmp/{s}/state.json", .{tmp.sub_path});
+    var state = std.StringHashMap(i64).init(allocator);
+
+    const body = failed_marker ++ "\nkept " ++ tools_b ++ "\n@**all** broke";
+    const issue: Issue = .{ .number = 20, .body = body, .user = bot };
+    const issues = try jsonReply(allocator, &[_]Issue{
+        .{ .number = 23, .body = body, .user = person },
+        .{ .number = 22, .body = body, .user = bot, .pull_request = .{ .bool = true } },
+        .{ .number = 21, .body = "no marker", .user = bot },
+        issue,
+    });
+    const spoofed = try jsonReply(allocator, &[_]Comment{
+        .{ .body = recovered_marker, .user = person },
+        .{ .body = recovered_marker, .user = other_bot },
+        .{ .body = "a note", .user = bot },
+    });
+
+    // A failed post records nothing, so the next run posts it.
+    const refused = try runImageReport(allocator, &state, path, &.{ issues, spoofed, .{ .status = "500 Internal Server Error", .body = "{}" } });
+    try std.testing.expectEqual(error.ZulipHttpStatus, refused.err.?);
+    try std.testing.expectEqual(null, state.get(image_failed_key));
+
+    const first = try runImageReport(allocator, &state, path, &.{ issues, spoofed, posted });
+    try std.testing.expectEqual(null, first.err);
+    try std.testing.expectEqual(@as(usize, 3), first.requests.len);
+    try std.testing.expect(mem.startsWith(u8, first.requests[0], "GET /repos/thalamihq/orchengine/issues?labels=tooling&state=all&"));
+    try std.testing.expect(mem.startsWith(u8, first.requests[1], "GET /repos/thalamihq/orchengine/issues/20/comments?"));
+    const message = first.requests[2];
+    try std.testing.expect(mem.find(u8, message, "to=infra-updates&topic=CI+image&") != null);
+    try std.testing.expect(mem.find(u8, message, &tools_a) != null);
+    try std.testing.expect(mem.find(u8, message, "issues%2F20%29") != null);
+    // The mention is between the fences.
+    try std.testing.expect(mem.find(u8, message, "%60%60%60text%0Akept") != null);
+    try std.testing.expect(mem.find(u8, message, "broke%0A%60%60%60") != null);
+    try std.testing.expectEqual(@as(?i64, 1), state.get(image_failed_key));
+    var saved = try loadState(allocator, std.testing.io, path);
+    try std.testing.expectEqual(@as(?i64, 20), saved.get(image_issue_key));
+
+    // Another failing night.
+    const again = try jsonReply(allocator, &[_]Comment{.{ .body = failed_marker, .user = bot }});
+    const repeated = try runImageReport(allocator, &state, path, &.{ issues, again });
+    try std.testing.expectEqual(@as(usize, 2), repeated.requests.len);
+
+    const recovered = try jsonReply(allocator, &[_]Comment{.{ .body = recovered_marker, .user = bot }});
+    const recovery = try runImageReport(allocator, &state, path, &.{ issues, recovered, posted });
+    try std.testing.expectEqual(@as(usize, 3), recovery.requests.len);
+    try std.testing.expect(mem.find(u8, recovery.requests[2], "passes+again") != null);
+    try std.testing.expect(mem.find(u8, recovery.requests[2], &tools_b) != null);
+    try std.testing.expectEqual(@as(?i64, 0), state.get(image_failed_key));
+    const quiet = try runImageReport(allocator, &state, path, &.{ issues, recovered });
+    try std.testing.expectEqual(@as(usize, 2), quiet.requests.len);
+
+    // The same issue fails again, with the text of that comment.
+    const relapse = try jsonReply(allocator, &[_]Comment{
+        .{ .body = recovered_marker, .user = bot },
+        .{ .body = failed_marker ++ "\nsecond log", .user = bot },
+    });
+    const relapsed = try runImageReport(allocator, &state, path, &.{ issues, relapse, posted });
+    try std.testing.expectEqual(@as(usize, 3), relapsed.requests.len);
+    try std.testing.expect(mem.find(u8, relapsed.requests[2], "second+log") != null);
+
+    // A new issue posts again, even while a failure is already posted.
+    const newer = try jsonReply(allocator, &[_]Issue{ .{ .number = 30, .body = body, .user = bot }, issue });
+    const reopened = try runImageReport(allocator, &state, path, &.{ newer, .{ .body = "[]" }, posted });
+    try std.testing.expectEqual(@as(usize, 3), reopened.requests.len);
+    try std.testing.expectEqual(@as(?i64, 30), state.get(image_issue_key));
+}
+
+test "an issue that recovered before it was seen is not reported" {
+    // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var state = std.StringHashMap(i64).init(allocator);
+    const issues = try jsonReply(allocator, &[_]Issue{.{ .number = 20, .body = failed_marker, .user = bot }});
+    // The recovery is on the second page of comments.
+    const full_page = try jsonReply(allocator, &@as([image_page_size]Comment, @splat(.{ .body = failed_marker, .user = bot })));
+    const last_page = try jsonReply(allocator, &[_]Comment{.{ .body = recovered_marker, .user = bot }});
+    const run_result = try runImageReport(allocator, &state, "unused", &.{ issues, full_page, last_page });
+    try std.testing.expectEqual(null, run_result.err);
+    try std.testing.expectEqual(@as(usize, 3), run_result.requests.len);
+    try std.testing.expect(mem.find(u8, run_result.requests[2], "&page=2 ") != null);
+    try std.testing.expectEqual(@as(u32, 0), state.count());
+}
+
+test "a token without Issues: read posts nothing" {
+    // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var state = std.StringHashMap(i64).init(allocator);
+    const run_result = try runImageReport(allocator, &state, "unused", &.{.{ .status = "403 Forbidden", .body = "{}" }});
+    try std.testing.expectEqual(error.GithubForbidden, run_result.err.?);
+    try std.testing.expectEqual(@as(usize, 1), run_result.requests.len);
+}
+
+test "a long excerpt keeps both ends and cannot close its code block" {
+    // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const letters: [4000][2]u8 = @splat("é".*);
+    const body = try mem.concat(allocator, u8, &.{ failed_marker ++ "\nstart\n", mem.asBytes(&letters), "\n````\n@**all** end" });
+    const message = try formatImageMessage(allocator, .{ .issue = 1, .marker = parseImageMarker(body).?, .body = body });
+    try std.testing.expect(mem.find(u8, message, "\n`````text\nstart\n") != null);
+    try std.testing.expect(mem.endsWith(u8, message, "@**all** end\n`````"));
+    try std.testing.expect(mem.find(u8, message, "\n[...]\n") != null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(message));
+    try std.testing.expect(message.len < 3500);
 }

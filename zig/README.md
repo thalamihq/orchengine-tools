@@ -544,6 +544,36 @@ refused. A failed download or upload is retried after 5 minutes; `zigdepends`
 failing 3 times in a row on a commit refuses it. The bucket
 deletes old reports by its own lifecycle rule; the status keeps its link.
 
+## health-worker
+
+Posts the health of the other workers to the `Pulse` topic of the
+`infra-updates` Zulip stream, and reports PR worker crashes, changes of
+`orchengine`'s `main` that Buildkite did not make, and whether the CI image
+build passes with the newest `orchengine-tools` (topic `CI image`).
+`src/health_worker.zig` describes the rules.
+
+Build it from `main`:
+
+```bash
+cd ~/Projects/orchengine-tools/zig
+zig build -Doptimize=safe
+install -m 755 zig-out/bin/health-worker ~/.local/bin/
+```
+
+`~/.config/health-worker/env`, readable only by its user (`chmod 600`):
+
+```sh
+# Fine-grained token for thalamihq/orchengine: Contents read and Issues read.
+GITHUB_TOKEN=
+ZULIP_SERVER=
+ZULIP_EMAIL=
+ZULIP_API_KEY=
+```
+
+A systemd user timer runs it every 5 minutes. The state is in
+`~/.local/state/health-worker/state.json` (`--state FILE` moves it).
+`--check-only` prints the health report and posts nothing.
+
 ## benchmark-worker
 
 Records the nightly benchmark runs of `thalamihq/orchengine`, publishes the
