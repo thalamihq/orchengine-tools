@@ -4,8 +4,8 @@ set -euo pipefail
 
 src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="${ORCHENGINE_REPO:-https://github.com/thalamihq/orchengine.git}"
-# orche runs the zlint in this checkout's bin/, so build it there.
-unset TOOLS_BIN
+# Build the zlint this checkout pins, into the bin/ that orche runs it from.
+unset TOOLS_BIN ZLINT_DIR ZLINT_SRC_DIR
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

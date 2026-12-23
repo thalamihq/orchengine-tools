@@ -14,11 +14,11 @@ fail() {
 
 mkdir -p "$tmp/tools/zig/zig-out/bin" "$tmp/path" "$tmp/scratch"
 cp "$src/orchengine-check" "$tmp/tools/zig/"
-printf '#!/bin/sh\npwd >"%s"\n' "$tmp/built" >"$tmp/path/zig"
+printf '#!/bin/sh\npwd >"%s"\n[ ! -e "%s" ]\n' "$tmp/built" "$tmp/broken" >"$tmp/path/zig"
 # Passes only for `check --source --tools-dir <tools> <clone of main>`.
 cat >"$tmp/tools/zig/zig-out/bin/orche" <<'STUB'
 #!/bin/sh
-[ -z "${TOOLS_BIN:-}" ] && [ "$1 $2 $3" = "check --source --tools-dir" ] &&
+[ -z "${TOOLS_BIN:-}${ZLINT_DIR:-}${ZLINT_SRC_DIR:-}" ] && [ "$1 $2 $3" = "check --source --tools-dir" ] &&
     [ -x "$4/zig/orchengine-check" ] && [ "$(cat "$5/state")" = good ]
 STUB
 chmod +x "$tmp/path/zig" "$tmp/tools/zig/zig-out/bin/orche"
@@ -33,14 +33,24 @@ commit() {
 
 check() {
     PATH="$tmp/path:$PATH" TMPDIR="$tmp/scratch" TOOLS_BIN="$tmp/other" \
+        ZLINT_DIR="$tmp/other" ZLINT_SRC_DIR="$tmp/other" \
         ORCHENGINE_REPO="$tmp/origin" "$tmp/tools/zig/orchengine-check" >"$tmp/log" 2>&1
 }
 
+commit bad
+git -C "$tmp/origin" branch other
 commit good
+# Only main counts, whatever branch the repository has checked out.
+git -C "$tmp/origin" checkout --quiet other
 check || fail "failed although orche passes"
 [ "$(cat "$tmp/built")" = "$tmp/tools/zig" ] || fail "did not build its own checkout"
 [ -z "$(ls -A "$tmp/scratch")" ] || fail "left files behind after a pass"
 
+touch "$tmp/broken"
+if check; then fail "passed although the build failed"; fi
+rm "$tmp/broken"
+
+git -C "$tmp/origin" checkout --quiet main
 commit bad
 if check; then fail "passed although orche fails on the newest main"; fi
 [ -z "$(ls -A "$tmp/scratch")" ] || fail "left files behind after a failure"
