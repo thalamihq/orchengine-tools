@@ -191,9 +191,9 @@ CI consumes a pinned prebuilt binary instead of building zlint on every run.
 `zig/zlint.lock` pins the zlint commit. `zlint-release` builds and smoke-tests
 the artifact for the host — `zlint-linux-x86_64`, `zlint-macos-aarch64`, or
 `zlint-macos-x86_64` — and writes it to `out/release/`. The release workflow at
-`.github/workflows/zlint-release.yml` currently publishes only the
-`linux-x86_64` tarball on a `zlint-v*` tag; it runs the golden test and prints
-the checksum for the consumer pin. macOS consumers build the same commit with
+`.github/workflows/zlint-release.yml` publishes only `linux-x86_64` tarballs on a
+`zlint-v*` tag: zlint, after the golden test, and `zigdepends` from the same
+commit. orchengine pins both in its `build.zig.zon` for `zig build lint`. macOS consumers build the same commit with
 `zlint-release` or `zlint-rules-build`.
 
 The binary contains the rule set from this repository at that commit. Changing
