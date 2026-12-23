@@ -146,6 +146,171 @@ pub fn parse(model_ptr: *Model, source: []const u8) !void {
             else => {},
         }
     }
+
+    if (obj.get("architecture")) |value| {
+        model_ptr.config.architecture = try parseArchitecture(gpa, value);
+    }
+}
+
+const Architecture = model.Architecture;
+
+/// Parses the `architecture` section. Every layer needs `name`, `paths`,
+/// `imports` (a list or `"*"`), and `modules` (`{"allow": [...]}`,
+/// `{"deny": [...]}`, or `"*"`), so a forgotten field fails instead of
+/// allowing everything.
+fn parseArchitecture(gpa: model.Gpa, value: std.json.Value) !Architecture {
+    const obj = objectOf(value) orelse return error.InvalidArchitecture;
+    try onlyKeys(obj, &.{ "include", "exclude", "layers", "groups" });
+    const layer_values = arrayOf(obj.get("layers")) orelse return error.InvalidArchitecture;
+    if (layer_values.len == 0) return error.InvalidArchitecture;
+
+    // Names first, so a layer may import a layer declared after it.
+    const names = try gpa.alloc([]const u8, layer_values.len);
+    for (layer_values, 0..) |layer_value, i| {
+        const layer_obj = objectOf(layer_value) orelse return error.InvalidArchitecture;
+        const name = stringOf(layer_obj.get("name")) orelse return error.InvalidArchitecture;
+        if (name.len == 0) return error.InvalidArchitecture;
+        for (names[0..i]) |earlier| {
+            if (mem.eql(u8, earlier, name)) return error.DuplicateArchitectureLayer;
+        }
+        names[i] = name;
+    }
+
+    const layers = try gpa.alloc(Architecture.Layer, layer_values.len);
+    for (layer_values, layers, names) |layer_value, *layer, name| {
+        errdefer std.log.warn("architecture: in layer '{s}'", .{name});
+        const layer_obj = objectOf(layer_value).?;
+        try onlyKeys(layer_obj, &.{ "name", "paths", "imports", "modules" });
+        layer.* = .{
+            .name = name,
+            .paths = try requiredStrings(gpa, layer_obj.get("paths")),
+            .imports = try parseLayerImports(gpa, names, layer_obj.get("imports") orelse return error.InvalidArchitecture),
+            .modules = try parseModules(gpa, layer_obj.get("modules") orelse return error.InvalidArchitecture),
+        };
+    }
+
+    var groups: []Architecture.Group = &.{};
+    if (obj.get("groups")) |groups_value| {
+        const group_values = arrayOf(groups_value) orelse return error.InvalidArchitecture;
+        groups = try gpa.alloc(Architecture.Group, group_values.len);
+        for (group_values, groups) |group_value, *group| {
+            const group_obj = objectOf(group_value) orelse return error.InvalidArchitecture;
+            errdefer std.log.warn("architecture: in group '{s}'", .{stringOf(group_obj.get("name")) orelse "?"});
+            try onlyKeys(group_obj, &.{ "name", "files", "deny_modules", "deny_paths" });
+            group.* = .{
+                .name = stringOf(group_obj.get("name")) orelse return error.InvalidArchitecture,
+                .files = try requiredStrings(gpa, group_obj.get("files")),
+                .deny_modules = try optionalStrings(gpa, group_obj.get("deny_modules")),
+                .deny_paths = try optionalStrings(gpa, group_obj.get("deny_paths")),
+            };
+            if (group.deny_modules.len == 0 and group.deny_paths.len == 0) return error.InvalidArchitecture;
+        }
+    }
+
+    return .{
+        .include = try optionalStrings(gpa, obj.get("include")),
+        .exclude = try optionalStrings(gpa, obj.get("exclude")),
+        .layers = layers,
+        .groups = groups,
+    };
+}
+
+fn parseLayerImports(gpa: model.Gpa, names: []const []const u8, value: std.json.Value) !?[]const Architecture.LayerImport {
+    if (isWildcard(value)) return null;
+    const items = arrayOf(value) orelse return error.InvalidArchitecture;
+    const imports = try gpa.alloc(Architecture.LayerImport, items.len);
+    for (items, imports) |item, *imp| {
+        switch (item) {
+            .string => |name| imp.* = .{ .layer = try layerIndex(names, name) },
+            .object => |o| {
+                try onlyKeys(o, &.{ "layer", "only" });
+                const name = stringOf(o.get("layer")) orelse return error.InvalidArchitecture;
+                imp.* = .{
+                    .layer = try layerIndex(names, name),
+                    .only = try requiredStrings(gpa, o.get("only")),
+                };
+            },
+            else => return error.InvalidArchitecture,
+        }
+    }
+    return imports;
+}
+
+/// Rejects a key the architecture section does not know, so a misspelled key
+/// cannot silently drop a restriction.
+fn onlyKeys(obj: std.json.ObjectMap, known: []const []const u8) !void {
+    for (obj.keys()) |key| {
+        for (known) |name| {
+            if (mem.eql(u8, key, name)) break;
+        } else {
+            std.log.warn("architecture: unknown key \"{s}\"", .{key});
+            return error.UnknownArchitectureKey;
+        }
+    }
+}
+
+fn layerIndex(names: []const []const u8, name: []const u8) !u32 {
+    for (names, 0..) |candidate, i| {
+        if (mem.eql(u8, candidate, name)) return @intCast(i);
+    }
+    std.log.warn("architecture: unknown layer '{s}'", .{name});
+    return error.UnknownArchitectureLayer;
+}
+
+fn parseModules(gpa: model.Gpa, value: std.json.Value) !Architecture.Modules {
+    if (isWildcard(value)) return .any;
+    const obj = objectOf(value) orelse return error.InvalidArchitecture;
+    try onlyKeys(obj, &.{ "allow", "deny" });
+    const allow = obj.get("allow");
+    const deny = obj.get("deny");
+    if ((allow == null) == (deny == null)) return error.InvalidArchitecture;
+    if (allow) |v| return .{ .allow = try stringList(gpa, v) };
+    return .{ .deny = try stringList(gpa, deny.?) };
+}
+
+fn isWildcard(value: std.json.Value) bool {
+    return switch (value) {
+        .string => |s| mem.eql(u8, s, "*"),
+        else => false,
+    };
+}
+
+fn objectOf(value: std.json.Value) ?std.json.ObjectMap {
+    return switch (value) {
+        .object => |o| o,
+        else => null,
+    };
+}
+
+fn arrayOf(value: ?std.json.Value) ?[]const std.json.Value {
+    const v = value orelse return null;
+    return switch (v) {
+        .array => |a| a.items,
+        else => null,
+    };
+}
+
+/// A list of strings; anything else in it is a config error.
+fn stringList(gpa: model.Gpa, value: std.json.Value) ![]const []const u8 {
+    const items = arrayOf(value) orelse return error.InvalidArchitecture;
+    const out = try gpa.alloc([]const u8, items.len);
+    for (items, out) |item, *s| {
+        s.* = switch (item) {
+            .string => |text| text,
+            else => return error.InvalidArchitecture,
+        };
+    }
+    return out;
+}
+
+fn requiredStrings(gpa: model.Gpa, value: ?std.json.Value) ![]const []const u8 {
+    const list = try stringList(gpa, value orelse return error.InvalidArchitecture);
+    if (list.len == 0) return error.InvalidArchitecture;
+    return list;
+}
+
+fn optionalStrings(gpa: model.Gpa, value: ?std.json.Value) ![]const []const u8 {
+    return stringList(gpa, value orelse return &.{});
 }
 
 fn stringOf(value: ?std.json.Value) ?[]const u8 {

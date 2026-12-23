@@ -839,12 +839,15 @@ fn addImport(model_ptr: *Model, file_idx: u32, imp: model.Import) !void {
                 existing.extra_aliases = extra;
             }
         }
+        existing.first_line = @min(existing.first_line, imp.line);
         existing.test_refs += imp.test_refs;
         existing.prod_refs += imp.prod_refs;
         if (imp.exported) existing.exported = true;
         return;
     }
-    try file.imports.append(model_ptr.gpa, imp);
+    var first = imp;
+    first.first_line = imp.line;
+    try file.imports.append(model_ptr.gpa, first);
 }
 
 pub fn addPath(model_ptr: *Model, io: Io, arg: []const u8) !void {

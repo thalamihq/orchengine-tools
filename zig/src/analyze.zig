@@ -3,6 +3,7 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const model = @import("model.zig");
 const graph = @import("graph.zig");
+const architecture = @import("architecture.zig");
 
 const Model = model.Model;
 const Gpa = model.Gpa;
@@ -18,6 +19,7 @@ pub fn run(model_ptr: *Model) !void {
     try addCallCycleFindings(model_ptr);
     try addUncalledPrivateFindings(model_ptr);
     try addTestOnlyImportFindings(model_ptr);
+    try architecture.addFindings(model_ptr);
     model_ptr.applySuppressions();
     computeDebt(model_ptr);
     try computeChains(model_ptr);
