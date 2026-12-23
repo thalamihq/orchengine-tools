@@ -42,10 +42,12 @@ and `zlint-release` all run on macOS (aarch64 and x86_64) as well as Linux.
 ### Checking against orchengine
 
 `orchengine-check` builds zlint with the rules of this checkout, `orche` and
-`zigdepends`, and runs `orche check` on a fresh clone of `orchengine` `main`:
+`zigdepends`, and runs `orche check` on a fresh clone of `orchengine` `main`.
+It checks the checkout it is in, so run it from the root of your branch's
+worktree:
 
 ```bash
-~/Projects/orchengine-tools/zig/orchengine-check
+zig/orchengine-check
 ```
 
 It exits non-zero when there is an error, and removes the clone either way.
@@ -53,8 +55,13 @@ As with `orche check`, a failed run keeps its zlint report in `zig/.tmp/`.
 `orchengine` is private, so this needs access to it and is not part of this
 repository's CI. `ORCHENGINE_REPO` overrides the URL or path it clones.
 
-zlint ignores rule options it does not know, so this does not notice a renamed
-or removed option.
+It does not notice:
+
+- a renamed or removed rule option, because zlint ignores options it does not
+  know;
+- a problem in the prebuilt zlint that `orche check --release` downloads. After
+  changing `zlint-release.env`, also run `orche check --release` on an
+  `orchengine` checkout.
 
 ## github-wire
 
@@ -336,7 +343,9 @@ All of them are implemented except `architecture`, which is schema-ready for
 its rule ticket: config accepts it, but it produces no findings.
 `project_rules` sets each rule's severity (`error`, `warning`, `note`), or
 switches it `off` so it reports nothing. A rule that is not listed is a
-`warning`. Unknown IDs are rejected.
+`warning`; a new rule must instead default to off in `Model.projectSeverity`,
+because `orchengine` cannot list it before its CI has the new version. Unknown
+IDs are rejected.
 
 `module-cycle` aggregates resolved imports between top-level facades/modules and
 reports SCC cycles such as `editor, workflowlower`. It is advisory by default:
