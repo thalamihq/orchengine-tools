@@ -153,7 +153,8 @@ pub const Config = struct {
     default_error_weight: u32 = 10,
     default_warning_weight: u32 = 1,
     default_note_weight: u32 = 0,
-    project_rule_severities: std.StringHashMapUnmanaged(Severity) = .empty,
+    /// Null means the rule is off.
+    project_rule_severities: std.StringHashMapUnmanaged(?Severity) = .empty,
     suppressions: std.ArrayList(Suppression) = .empty,
 };
 
@@ -445,7 +446,8 @@ pub const Model = struct {
         };
     }
 
-    pub fn projectSeverity(self: *const Model, rule_id: []const u8) Severity {
+    /// The configured severity of a project rule, or null when it is off.
+    pub fn projectSeverity(self: *const Model, rule_id: []const u8) ?Severity {
         return self.config.project_rule_severities.get(rule_id) orelse .warning;
     }
 

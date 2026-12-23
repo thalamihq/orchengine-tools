@@ -39,6 +39,23 @@ Commands:
 tooling is not: `zlint-rules-build`, `zlint-rules-test`, `zlint-rules-golden`,
 and `zlint-release` all run on macOS (aarch64 and x86_64) as well as Linux.
 
+### Checking against orchengine
+
+`orchengine-check` builds zlint with the rules of this checkout, `orche` and
+`zigdepends`, and runs `orche check` on a fresh clone of `orchengine` `main`:
+
+```bash
+~/Projects/orchengine-tools/zig/orchengine-check
+```
+
+It exits non-zero when there is an error, and removes the clone either way.
+As with `orche check`, a failed run keeps its zlint report in `zig/.tmp/`.
+`orchengine` is private, so this needs access to it and is not part of this
+repository's CI. `ORCHENGINE_REPO` overrides the URL or path it clones.
+
+zlint ignores rule options it does not know, so this does not notice a renamed
+or removed option.
+
 ## github-wire
 
 `github-wire` extracts the selected GitHub issue/pull-request schemas from a
@@ -317,8 +334,9 @@ Stable project rule IDs:
 
 All of them are implemented except `architecture`, which is schema-ready for
 its rule ticket: config accepts it, but it produces no findings.
-`project_rules` sets each rule's severity (`error`, `warning`, `note`). Unknown
-IDs are rejected.
+`project_rules` sets each rule's severity (`error`, `warning`, `note`), or
+switches it `off` so it reports nothing. A rule that is not listed is a
+`warning`. Unknown IDs are rejected.
 
 `module-cycle` aggregates resolved imports between top-level facades/modules and
 reports SCC cycles such as `editor, workflowlower`. It is advisory by default:

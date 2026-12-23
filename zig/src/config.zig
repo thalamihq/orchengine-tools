@@ -120,7 +120,7 @@ pub fn parse(model_ptr: *Model, source: []const u8) !void {
             .object => |rules| {
                 var it = rules.iterator();
                 while (it.next()) |entry| {
-                    const severity = severityOf(entry.value_ptr.*) orelse return error.InvalidSeverity;
+                    const severity = try severityOf(entry.value_ptr.*);
                     try model_ptr.config.project_rule_severities.put(gpa, entry.key_ptr.*, severity);
                 }
             },
@@ -156,15 +156,17 @@ fn stringOf(value: ?std.json.Value) ?[]const u8 {
     };
 }
 
-fn severityOf(value: std.json.Value) ?model.Severity {
+/// Null means `"off"`.
+fn severityOf(value: std.json.Value) error{InvalidSeverity}!?model.Severity {
     const s = switch (value) {
         .string => |text| text,
-        else => return null,
+        else => return error.InvalidSeverity,
     };
+    if (mem.eql(u8, s, "off")) return null;
     if (mem.eql(u8, s, "error")) return .@"error";
     if (mem.eql(u8, s, "warning") or mem.eql(u8, s, "warn")) return .warning;
     if (mem.eql(u8, s, "note") or mem.eql(u8, s, "info")) return .note;
-    return null;
+    return error.InvalidSeverity;
 }
 
 fn appendStrings(gpa: model.Gpa, list: *std.ArrayList([]const u8), value: std.json.Value) !void {
@@ -214,6 +216,18 @@ test "parse project rules and suppressions" {
     try std.testing.expectEqual(model.Severity.warning, m.projectSeverity("call-cycle"));
     try std.testing.expectEqual(@as(usize, 1), m.config.suppressions.items.len);
     try std.testing.expectEqualStrings("a.zig,b.zig", m.config.suppressions.items[0].key);
+}
+
+test "parse project rule switched off" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var m = testModel(arena.allocator());
+
+    try parse(&m, "{\"project_rules\":{\"import-cycle\":\"off\"}}");
+    try m.validateProjectConfig();
+
+    try std.testing.expectEqual(@as(?model.Severity, null), m.projectSeverity("import-cycle"));
+    try std.testing.expectEqual(model.Severity.warning, m.projectSeverity("call-cycle"));
 }
 
 test "reject unknown project rule" {

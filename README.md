@@ -28,3 +28,17 @@ cd /path/to/repo
 ```
 
 The Zig entry point is the repo-local `zig/zigdepends` wrapper.
+
+## Contributing
+
+Every version of these tools must work with the `orchengine` on `main`, because
+its CI picks up new versions on its own.
+
+- A new or stricter check starts switched off. Turn it on from `zlint.json` or
+  `zigdepends.json` in `orchengine` once its code passes.
+- A config or command change first accepts both the old and the new form. Drop
+  the old form after `orchengine` has moved to the new one.
+
+Before merging a change to the Zig tools, run
+[`zig/orchengine-check`](zig/README.md#checking-against-orchengine). It checks
+your branch against the current `orchengine` `main`.
