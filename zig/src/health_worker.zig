@@ -127,10 +127,7 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     crash_report catch |err| std.log.err("could not report the PR worker's crashes: {t}", .{err});
     pulse_report catch |err| std.log.err("could not update the health report: {t}", .{err});
     // Last, so that a GitHub request that hangs cannot hold back the reports and errors above.
-    const ci: Channel = if (config.ci_zulip) |ci_zulip|
-        .{ .zclient = .{ .allocator = allocator, .http = &client, .config = ci_zulip }, .stream = ci_stream_name }
-    else
-        .{ .zclient = zclient, .stream = stream_name };
+    const ci = ciChannel(zclient, config);
     const main_report = reportMainChanges(allocator, io, config, ci, &state);
     main_report catch |err| std.log.err("could not check the changes of main: {t}", .{err});
     const image_report = reportCiImage(allocator, io, config, ci, &state, github_api);
@@ -146,6 +143,14 @@ fn run(allocator: Allocator, init: std.process.Init) !void {
     try image_report;
     try slow_report;
     try merge_report;
+}
+
+/// Where CI news goes: the CI bot's stream, or without that bot the health bot's.
+fn ciChannel(zclient: zulip.Client, config: Config) Channel {
+    const ci_zulip = config.ci_zulip orelse return .{ .zclient = zclient, .stream = stream_name };
+    var ci_client = zclient;
+    ci_client.config = ci_zulip;
+    return .{ .zclient = ci_client, .stream = ci_stream_name };
 }
 
 fn updatePulse(
@@ -632,6 +637,8 @@ fn reportSlowTests(
             if (issue.number <= previous or issue.pull_request != null) continue;
             const author = issue.user orelse continue;
             if (!mem.eql(u8, author.type, "Bot") or !isSlowTestTicket(issue.body orelse continue)) continue;
+            // An issue opened between two requests moves the last one of a page to the next page.
+            if (tickets.last()) |last| if (issue.number >= last.number) continue;
             try tickets.append(allocator, issue);
         }
         if (issues.len < image_page_size or issues[issues.len - 1].number <= previous) break;
@@ -667,7 +674,8 @@ const Build = struct {
 };
 
 /// Posts one message for each merge build that failed, oldest first. Merges run
-/// one at a time, so a build never fails after one with a higher number.
+/// one at a time, but a build with a failed step can still have others running
+/// when the next one starts and fails. So it counts as failed at its first failed step.
 fn reportFailedMerges(
     allocator: Allocator,
     io: std.Io,
@@ -678,12 +686,12 @@ fn reportFailedMerges(
 ) !void {
     // Canceled builds have a state of their own.
     const url = try allocator.print(
-        "{s}/v2/organizations/" ++ merge_pipeline ++ "/builds?state=failed&per_page={d}",
+        "{s}/v2/organizations/" ++ merge_pipeline ++ "/builds?state%5B%5D=failed&state%5B%5D=failing&per_page={d}",
         .{ api, merge_page_size },
     );
     const reply = try getWithToken(allocator, channel.zclient.http, config.buildkite_token, url, &.{});
     if (reply.status != .ok) {
-        std.log.warn("Buildkite answered HTTP {d}: BUILDKITE_TOKEN needs read_builds", .{@backingInt(reply.status)});
+        std.log.warn("Buildkite answered HTTP {d}; 401 and 403 mean that BUILDKITE_TOKEN is wrong or lacks read_builds", .{@backingInt(reply.status)});
         return error.BuildkiteHttpStatus;
     }
     // Newest first.
@@ -693,6 +701,9 @@ fn reportFailedMerges(
         try state.put(merge_build_key, if (builds.len > 0) builds[0].number else 0);
         return saveState(allocator, io, config.state_path, state);
     };
+    if (builds.len == merge_page_size and builds[builds.len - 1].number > previous) {
+        std.log.warn("more than {d} merges failed since the last check; the oldest are not reported", .{merge_page_size});
+    }
     // A state file that cannot be written must stop this before it posts, or every run would post again.
     try saveState(allocator, io, config.state_path, state);
     var index = builds.len;
@@ -1275,7 +1286,7 @@ test "each new ticket for a slow test is reported once, oldest first" {
     try std.testing.expectEqual(@as(usize, 1), quiet.requests.len);
 }
 
-test "a slow test ticket on the second page is found" {
+test "slow test tickets on two pages are each reported once" {
     // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1286,11 +1297,15 @@ test "a slow test ticket on the second page is found" {
     var state = std.StringHashMap(i64).init(allocator);
     try state.put(slow_issue_key, 1);
     const marker = "<!-- ci-slow-test " ++ tools_a ++ tools_a[0..24].* ++ " -->";
-    const full_page = try jsonReply(allocator, &@as([image_page_size]Issue, @splat(.{ .number = 9, .user = person })));
-    const last_page = try jsonReply(allocator, &[_]Issue{.{ .number = 2, .title = "t", .body = marker, .user = bot }});
-    const run_result = try runReport(reportSlowTests, "ci", allocator, &state, path, &.{ full_page, last_page, posted });
+    var page_issues: [image_page_size]Issue = @splat(.{ .number = 9, .user = person });
+    const moved: Issue = .{ .number = 8, .title = "t", .body = marker, .user = bot };
+    page_issues[page_issues.len - 1] = moved;
+    const full_page = try jsonReply(allocator, &page_issues);
+    // The first page's last issue comes again when another one was opened in between.
+    const last_page = try jsonReply(allocator, &[_]Issue{ moved, .{ .number = 2, .title = "t", .body = marker, .user = bot } });
+    const run_result = try runReport(reportSlowTests, "ci", allocator, &state, path, &.{ full_page, last_page, posted, posted });
     try std.testing.expectEqual(null, run_result.err);
-    try std.testing.expectEqual(@as(usize, 3), run_result.requests.len);
+    try std.testing.expectEqual(@as(usize, 4), run_result.requests.len);
     try std.testing.expect(mem.find(u8, run_result.requests[1], "&page=2 ") != null);
 }
 
@@ -1309,7 +1324,7 @@ test "each failed merge is reported once, with the steps that failed" {
     const baseline = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{.{ .body = "[" ++ old ++ "]" }});
     try std.testing.expectEqual(null, baseline.err);
     try std.testing.expectEqual(@as(usize, 1), baseline.requests.len);
-    try std.testing.expect(mem.startsWith(u8, baseline.requests[0], "GET /v2/organizations/orchengine/pipelines/orchengine-merge/builds?state=failed&"));
+    try std.testing.expect(mem.startsWith(u8, baseline.requests[0], "GET /v2/organizations/orchengine/pipelines/orchengine-merge/builds?state%5B%5D=failed&state%5B%5D=failing&"));
     try std.testing.expect(mem.find(u8, baseline.requests[0], "Bearer mock-buildkite") != null);
 
     const builds: FakeHttp.Reply = .{ .body =
@@ -1319,14 +1334,18 @@ test "each failed merge is reported once, with the steps that failed" {
         \\  {"name":"Zig tests","state":"failed","soft_failed":false},{"name":"TSan","state":"timed_out"},
         \\  {"name":"Merge into main","state":"waiting_failed"}]},
     ++ old ++ "]" };
-    const reported = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{ builds, posted, posted });
-    try std.testing.expectEqual(null, reported.err);
-    try std.testing.expectEqual(@as(usize, 3), reported.requests.len);
+    // The second post fails, so the next run sends only that one.
+    const reported = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{ builds, posted, .{ .status = "500 Internal Server Error", .body = "{}" } });
+    try std.testing.expectEqual(error.ZulipHttpStatus, reported.err.?);
     try std.testing.expect(mem.find(u8, reported.requests[1], "to=ci&topic=Failed+merges&") != null);
     try std.testing.expect(mem.find(u8, reported.requests[1], "builds%2F61%29%0A%60%60%60text%0ABranch%3A+ticket%2F1-a%0ACommit%3A+Fix+%40%2A%2Aall%2A%2A%0AFailed%3A+Zig+tests%2C+TSan%0A%60%60%60") != null);
-    try std.testing.expect(mem.find(u8, reported.requests[2], "builds%2F62%29") != null);
-    try std.testing.expect(mem.find(u8, reported.requests[2], "no+step") != null);
-    const quiet = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{builds});
+    var saved = try loadState(allocator, std.testing.io, path);
+    const retried = try runReport(reportFailedMerges, "ci", allocator, &saved, path, &.{ builds, posted });
+    try std.testing.expectEqual(null, retried.err);
+    try std.testing.expectEqual(@as(usize, 2), retried.requests.len);
+    try std.testing.expect(mem.find(u8, retried.requests[1], "builds%2F62%29") != null);
+    try std.testing.expect(mem.find(u8, retried.requests[1], "no+step") != null);
+    const quiet = try runReport(reportFailedMerges, "ci", allocator, &saved, path, &.{builds});
     try std.testing.expectEqual(@as(usize, 1), quiet.requests.len);
 
     const refused = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{.{ .status = "401 Unauthorized", .body = "{}" }});
@@ -1342,4 +1361,47 @@ test "the CI bot needs both of its settings" {
     try std.testing.expectEqualStrings("https://z.invalid", ci.server);
     try std.testing.expectEqualStrings("ci", ci.email);
     try std.testing.expectEqualStrings("k2", ci.api_key);
+}
+
+test "a state file that cannot be written stops the CI reports before they post" {
+    // zlint-disable-next-line no-test-arena -- the worker allocates everything from one arena per run
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A directory in the place of the file.
+    try tmp.dir.createDirPath(std.testing.io, "state.json");
+    const path = try allocator.print(".zig-cache/tmp/{s}/state.json", .{tmp.sub_path});
+    var state = std.StringHashMap(i64).init(allocator);
+    try state.put(slow_issue_key, 1);
+    try state.put(merge_build_key, 1);
+    const marker = "<!-- ci-slow-test " ++ tools_a ++ tools_a[0..24].* ++ " -->";
+    const issues = try jsonReply(allocator, &[_]Issue{.{ .number = 2, .title = "t", .body = marker, .user = bot }});
+    const slow = try runReport(reportSlowTests, "ci", allocator, &state, path, &.{ issues, posted });
+    try std.testing.expect(slow.err != null);
+    try std.testing.expectEqual(@as(usize, 1), slow.requests.len);
+    const builds: FakeHttp.Reply = .{ .body = "[{\"number\":2,\"branch\":\"b\",\"jobs\":[]}]" };
+    const merges = try runReport(reportFailedMerges, "ci", allocator, &state, path, &.{ builds, posted });
+    try std.testing.expect(merges.err != null);
+    try std.testing.expectEqual(@as(usize, 1), merges.requests.len);
+}
+
+test "CI news stays with the health bot until there is a CI bot" {
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer client.deinit();
+    var config: Config = .{
+        .zulip = .{ .server = "https://z.invalid", .email = "health", .api_key = "k1" },
+        .github_token = "",
+        .state_path = "unused",
+    };
+    const zclient: zulip.Client = .{ .allocator = std.testing.allocator, .http = &client, .config = config.zulip };
+    const without = ciChannel(zclient, config);
+    try std.testing.expectEqualStrings("infra-updates", without.stream);
+    try std.testing.expectEqualStrings("health", without.zclient.config.email);
+    config.ci_zulip = .{ .server = "https://z.invalid", .email = "ci", .api_key = "k2" };
+    const with = ciChannel(zclient, config);
+    try std.testing.expectEqualStrings("ci", with.stream);
+    try std.testing.expectEqualStrings("ci", with.zclient.config.email);
+    try std.testing.expectEqualStrings("k2", with.zclient.config.api_key);
 }
