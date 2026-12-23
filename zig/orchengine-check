@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Check this tools checkout against the current orchengine main.
+set -euo pipefail
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="${ORCHENGINE_REPO:-https://github.com/thalamihq/orchengine.git}"
+# orche runs the zlint in this checkout's bin/, so build it there.
+unset TOOLS_BIN
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+git clone --quiet --depth 1 --branch main "$repo" "$tmp/orchengine"
+echo "orchengine-check: orchengine main is $(git -C "$tmp/orchengine" rev-parse HEAD)"
+
+(cd "$src" && zig build -Doptimize=ReleaseSafe)
+"$src/zig-out/bin/orche" check --source --tools-dir "$src/.." "$tmp/orchengine"
+echo "orchengine-check: OK"

@@ -49,6 +49,7 @@ jobs:
       - run: cd zig && ./zigdepends-diff-test
       - run: cd zig && ./zlint-rules-test
       - run: cd zig && ./zlint-scripts-test && shellcheck zlint-scripts-test
+      - run: cd zig && ./orchengine-check-test
       - run: cd zig && ./zlint-rules-build
       - run: cd zig && ./zlint-rules-golden
       - run: cd zig && ./bin/zlint-orche -q -c zlint.json src zlint_rules
@@ -66,7 +67,7 @@ jobs:
       - name: ShellCheck
         run: |
           command -v shellcheck >/dev/null || { sudo apt-get update; sudo apt-get install -y shellcheck; }
-          shellcheck zig/zlint-download zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test zig/zlint-scripts-test zig/zigdepends zig/zigdepends-build zig/zigdepends-test zig/zigdepends-diff-test opencode-plugins/orch-usage/systemd/daily-report.sh
+          shellcheck zig/orchengine-check zig/orchengine-check-test zig/zlint-download zig/zlint-src zig/zlint-release zig/zlint-rules-build zig/zlint-rules-golden zig/zlint-rules-test zig/zlint-scripts-test zig/zigdepends zig/zigdepends-build zig/zigdepends-test zig/zigdepends-diff-test opencode-plugins/orch-usage/systemd/daily-report.sh
 
   zigdepends-preview:
     name: Dependency preview

@@ -514,7 +514,7 @@ fn findModuleCycles(model_ptr: *Model) !void {
 
 fn addModuleCycleFindings(model_ptr: *Model) !void {
     const gpa = model_ptr.gpa;
-    const severity = model_ptr.projectSeverity("module-cycle");
+    const severity = model_ptr.projectSeverity("module-cycle") orelse return;
     for (model_ptr.module_cycles.items) |cycle| {
         if (cycle.modules.len == 0) continue;
         try model_ptr.findings.append(gpa, .{
@@ -552,7 +552,7 @@ fn moduleCycleMessage(model_ptr: *Model, cycle: model.ModuleCycle) ![]const u8 {
 
 fn addImportCycleFindings(model_ptr: *Model) !void {
     const gpa = model_ptr.gpa;
-    const severity = model_ptr.projectSeverity("import-cycle");
+    const severity = model_ptr.projectSeverity("import-cycle") orelse return;
     for (model_ptr.import_cycles.items) |cycle| {
         if (cycle.nodes.len == 0 or cycleHasGenerated(model_ptr, cycle)) continue;
         try model_ptr.findings.append(gpa, .{
@@ -570,7 +570,7 @@ fn addImportCycleFindings(model_ptr: *Model) !void {
 
 fn addCallCycleFindings(model_ptr: *Model) !void {
     const gpa = model_ptr.gpa;
-    const severity = model_ptr.projectSeverity("call-cycle");
+    const severity = model_ptr.projectSeverity("call-cycle") orelse return;
     for (model_ptr.call_cycles.items) |cycle| {
         if (cycle.nodes.len == 0) continue;
         if (callCycleHasGenerated(model_ptr, cycle)) continue;
@@ -653,7 +653,7 @@ fn callCycleMessage(model_ptr: *Model, members: []const u32) ![]const u8 {
 
 fn addUncalledPrivateFindings(model_ptr: *Model) !void {
     const gpa = model_ptr.gpa;
-    const severity = model_ptr.projectSeverity("uncalled-private-function");
+    const severity = model_ptr.projectSeverity("uncalled-private-function") orelse return;
     for (model_ptr.files.items, 0..) |file, file_idx| {
         if (file.generated) continue;
         for (file.fns.items) |fn_idx| {
@@ -718,7 +718,7 @@ fn countNameMentions(model_ptr: *Model, name: []const u8) u32 {
 
 fn addTestOnlyImportFindings(model_ptr: *Model) !void {
     const gpa = model_ptr.gpa;
-    const severity = model_ptr.projectSeverity("test-only-import");
+    const severity = model_ptr.projectSeverity("test-only-import") orelse return;
     for (model_ptr.files.items, 0..) |file, file_idx| {
         if (file.generated) continue;
         const label = model_ptr.fileLabel(@intCast(file_idx));
@@ -1119,6 +1119,61 @@ test "import cycle finding and suppression" {
 
     try std.testing.expect(m.findings.items[0].suppressed);
     try std.testing.expectEqual(@as(u32, 0), m.total_debt);
+}
+
+test "project rules set to off report nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const extract = @import("extract.zig");
+
+    // Trips every implemented project rule.
+    const sources = [_]SourceFile{
+        .{ .path = "src/a.zig", .source =
+        \\const b = @import("b.zig");
+        \\const c = @import("c.zig");
+        \\pub fn loop() void {
+        \\    loop();
+        \\    b.run();
+        \\}
+        \\fn orphan() void {}
+        \\test "c" {
+        \\    c.run();
+        \\}
+        },
+        .{ .path = "src/b.zig", .source =
+        \\const a = @import("a.zig");
+        \\pub fn run() void {
+        \\    a.loop();
+        \\}
+        },
+        .{ .path = "src/c.zig", .source = "pub fn run() void {}" },
+    };
+    const implemented = [_][]const u8{
+        "import-cycle",
+        "module-cycle",
+        "call-cycle",
+        "uncalled-private-function",
+        "test-only-import",
+    };
+
+    for ([_]bool{ false, true }) |off| {
+        var m = Model{ .gpa = alloc, .root = ".", .title = "test", .settings = .{} };
+        if (off) {
+            for (model.project_rule_ids) |id| try m.config.project_rule_severities.put(alloc, id, null);
+        }
+        for (sources) |s| try extract.extractSource(&m, s.path, s.path, s.source);
+        try run(&m);
+
+        for (implemented) |id| {
+            var found = false;
+            for (m.findings.items) |finding| found = found or mem.eql(u8, finding.rule_id, id);
+            errdefer std.debug.print("rule {s}, off={}\n", .{ id, off });
+            try std.testing.expectEqual(!off, found);
+        }
+        if (off) try std.testing.expectEqual(@as(usize, 0), m.findings.items.len);
+    }
 }
 
 test "module cycle finding is advisory debt and suppressible" {
