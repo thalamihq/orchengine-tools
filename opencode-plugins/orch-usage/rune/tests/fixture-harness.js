@@ -4,16 +4,23 @@
  * Server/Layout/Sessions/Models/Windows services) and feeds RPC payloads shaped like the server
  * plugin's answers (`../plugin/rpc.js`, which mirror `../src/types.zig`).
  *
- * Run: node tests/fixture-harness.js
+ * Run: bun tests/fixture-harness.js
  */
 const assert = require("assert");
 const fs = require("fs");
-const Module = require("module");
 const path = require("path");
 
 const INIT_PATH = path.join(__dirname, "..", "init.js");
 const PLUGIN_FIXTURES = path.join(__dirname, "..", "..", "plugin", "test", "fixtures");
 const NOW = 1766000060000; // a minute after the fixtures' generated_at_ms
+
+function loadInit(stubRequire) {
+    const source = fs.readFileSync(INIT_PATH, "utf8");
+    const mod = { exports: {} };
+    const fn = new Function("require", "module", "exports", "__filename", "__dirname", source);
+    fn(stubRequire, mod, mod.exports, INIT_PATH, path.dirname(INIT_PATH));
+    return mod.exports;
+}
 
 const readFixture = (name) => JSON.parse(fs.readFileSync(path.join(PLUGIN_FIXTURES, name), "utf8"));
 
@@ -55,15 +62,14 @@ async function scenario(name, setup, fn) {
     const state = { rpcCalls: [], services: [], panel: null, pill: null, titlebar: null, commands: {}, events: {}, goUsage: undefined };
     const realNow = Date.now;
     const realSetInterval = global.setInterval;
-    const originalLoad = Module._load;
     let windowSetup = null;
 
     Date.now = () => NOW;
     global.setInterval = () => 0;
-    Module._load = function (request, ...rest) {
+    const stubRequire = (request) => {
         if (request === "@opencode/plugin") return { defineWindow: (f) => { windowSetup = f; return {}; } };
         if (request === "@opencode/ui") return makeUi();
-        return originalLoad.call(this, request, ...rest);
+        return require(request);
     };
 
     const Server = {
@@ -113,18 +119,15 @@ async function scenario(name, setup, fn) {
     };
 
     try {
-        delete require.cache[INIT_PATH];
-        require(INIT_PATH);
+        loadInit(stubRequire);
         assert(windowSetup, "defineWindow captured");
         windowSetup(ctx);
         await flush();
         await fn(api);
         console.log("ok - " + name);
     } finally {
-        Module._load = originalLoad;
         Date.now = realNow;
         global.setInterval = realSetInterval;
-        delete require.cache[INIT_PATH];
     }
 }
 

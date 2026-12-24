@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 // A stand-in for the orch-usage binary: prints fixture JSON that matches types.zig.
 // FAKE_MODE: ok (default) | fail | hang | badjson | slow. FAKE_LOG: file that gets one JSON
 // line per call: { args, stdin }.
