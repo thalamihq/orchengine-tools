@@ -11,7 +11,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit && tsc --noEmit -p ../rune",
-    "test": "node --test test/ && node ../rune/tests/fixture-harness.js"
+    "test": "bun test ./test/ && bun ../rune/tests/fixture-harness.js"
   },
   "devDependencies": {
     "@opencode/plugin": "2.5.1",
