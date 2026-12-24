@@ -685,6 +685,14 @@ rules, it uploads both to the report store, where
 `https://reports.thalamihq.com/benchmarks/` serves them behind Cloudflare
 Access.
 
+With `BUILDKITE_TOKEN` it also reads the daily comparison of `main` with a fixed
+reference commit from the Buildkite pipeline `orchengine-benchmark`. It records
+each new result in `data/comparisons.json` and posts one message to the
+`Benchmark comparison` topic of `#benchmarks`: the benchmarks that are worse than
+their limit, or that there are none. A failed build is posted too.
+[Daily benchmark comparison](https://github.com/thalamihq/orchengine/blob/main/docs/daily-comparison.md)
+explains the numbers.
+
 It needs `curl` 8.3 or newer. Build it from `main`:
 
 ```bash
@@ -707,6 +715,8 @@ REPORT_STORE_URL=https://ACCOUNT_ID.r2.cloudflarestorage.com/ci-reports
 # Key that can read and write objects in this bucket only.
 REPORT_STORE_KEY_ID=
 REPORT_STORE_KEY_SECRET=
+# Optional: Buildkite API token with only read_builds, for the daily comparison.
+BUILDKITE_TOKEN=
 ```
 
 `~/.config/systemd/user/benchmark-worker.service`:

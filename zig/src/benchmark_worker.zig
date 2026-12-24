@@ -30,7 +30,10 @@
 //!    summaries use the history fetched again. Either way the summaries still
 //!    run, the first failure of an episode is posted once to Zulip, and the
 //!    tick exits non-zero; the next tick retries.
-//! 2. Summaries. Posts each new history entry as the first message of its
+//! 2. Comparisons. Records and posts each new build of the daily comparison with
+//!    a fixed reference commit (`benchmark_comparison.zig`), when BUILDKITE_TOKEN
+//!    is set. Its errors count as publish failures.
+//! 3. Summaries. Posts each new history entry as the first message of its
 //!    own per-run topic (`formatTopic`), then the failure and stale reports.
 //!
 //! The log download follows GitHub's redirect to its storage host without
@@ -38,7 +41,7 @@
 //!
 //! State (`{"last_timestamp", "last_missing_report_for", "last_failed_run_id",
 //! "checked_attempts", "dashboard_history_sha", "dashboard_index_sha",
-//! "publish_failing"}`; the markers are null (false) until checkpointed, and
+//! "publish_failing", "last_comparison_build"}`; the markers are null (false) until checkpointed, and
 //! older files without them parse that way):
 //!   * No cursor: bootstrap at the latest entry, post no summaries. The
 //!     failed-run and stale checks below still apply.
@@ -65,7 +68,8 @@
 //! Config (env): GITHUB_TOKEN (thalamihq/orchengine Actions read,
 //! thalamihq/orchengine-benchmarks Contents read and write), ZULIP_SERVER,
 //! ZULIP_EMAIL, ZULIP_API_KEY, REPORT_STORE_URL (https://HOST/BUCKET),
-//! REPORT_STORE_KEY_ID, REPORT_STORE_KEY_SECRET (not needed by --check-only)
+//! REPORT_STORE_KEY_ID, REPORT_STORE_KEY_SECRET (not needed by --check-only);
+//! optional: BUILDKITE_TOKEN (read_builds)
 //! Flags: --state FILE, --check-only (reads only: no commit, upload, post or
 //! state write; prints what it would do)
 
@@ -73,6 +77,7 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const zulip = @import("zulip.zig");
+const comparison = @import("benchmark_comparison.zig");
 
 const orchengine_api_url = "https://api.github.com/repos/thalamihq/orchengine";
 const benchmarks_contents_url = "https://api.github.com/repos/thalamihq/orchengine-benchmarks/contents/";
@@ -117,6 +122,8 @@ const missing_report_after_sec: i64 = 48 * 60 * 60;
 const Config = struct {
     zulip: zulip.Config,
     github_token: []const u8,
+    /// Buildkite API token with read_builds. Empty: no comparisons are read.
+    buildkite_token: []const u8 = "",
     state_path: []const u8,
     check_only: bool = false,
     /// Report store base URL, https://HOST/BUCKET without a trailing slash.
@@ -175,7 +182,7 @@ const WorkflowRunsResponse = struct {
 };
 
 /// A file of `orchengine-benchmarks` main: its blob sha and its bytes.
-const Blob = struct {
+pub const Blob = struct {
     sha: []const u8,
     bytes: []const u8,
 };
@@ -185,7 +192,7 @@ const CheckedAttempt = struct {
     run_attempt: i64,
 };
 
-const State = struct {
+pub const State = struct {
     last_timestamp: []const u8,
     /// Latest entry a missing-benchmark report was already posted for
     /// (null in legacy state files).
@@ -204,6 +211,8 @@ const State = struct {
     /// Set when a publish failure was announced on Zulip, cleared by the next
     /// tick that publishes without one: one message per failure episode.
     publish_failing: bool = false,
+    /// Newest comparison build that was posted or passed over; 0 before the first.
+    last_comparison_build: i64 = 0,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -262,6 +271,7 @@ fn tick(backend: anytype, state: *State) !void {
         noteFailure(&failure, "recording the benchmark history", err);
         history = try backend.fetchHistory();
     };
+    comparison.publish(backend, state) catch |err| noteFailure(&failure, "publishing the comparison with the reference commit", err);
     try announcePublishing(backend, state, failure);
     try backend.summarize(history.bytes, workflow_runs, state);
     if (failure) |err| return err;
@@ -284,7 +294,7 @@ fn announcePublishing(backend: anytype, state: *State, failure: ?anyerror) !void
     };
     if (state.publish_failing) return;
     const text = try backend.allocator.print("**Benchmark publishing failed** · `{t}` · see the benchmark-worker log; the next tick retries", .{err});
-    backend.notify(text) catch |notify_err| {
+    backend.notify(publishing_topic, text) catch |notify_err| {
         std.log.warn("posting the publish failure failed: {t}", .{notify_err});
         return;
     };
@@ -316,24 +326,50 @@ const GithubBackend = struct {
             std.debug.print("would record benchmark run {d} in {s}\n", .{ run_id, history_path });
             return sha;
         }
-        const new_sha = try commitHistory(self.ctx, bytes, sha, run_id);
+        const new_sha = try commitFile(self.ctx, history_path, try self.allocator.print("Record benchmark run {d}", .{run_id}), bytes, sha);
         std.log.info("recorded benchmark run {d}", .{run_id});
         return new_sha;
+    }
+
+    pub fn listBuilds(self: *GithubBackend) ![]const comparison.Build {
+        const token = self.ctx.config.buildkite_token;
+        if (token.len == 0) return &.{};
+        const authorization = try mem.concat(self.allocator, u8, &.{ "Bearer ", token });
+        const headers = [_]std.http.Header{.{ .name = "Authorization", .value = authorization }};
+        const reply = try httpRequest(self.allocator, self.ctx.client, .GET, comparison.builds_url, &headers, null, 8 * 1024 * 1024);
+        if (reply.status != 200) {
+            std.log.warn("Buildkite answered HTTP {d}; 401 and 403 mean that BUILDKITE_TOKEN is wrong or lacks read_builds", .{reply.status});
+            return error.BuildkiteHttpStatus;
+        }
+        return comparison.parseBuilds(self.allocator, reply.body);
+    }
+
+    pub fn fetchComparisons(self: *GithubBackend) !Blob {
+        return fetchBlob(self.ctx, comparison.comparisons_path);
+    }
+
+    pub fn commitComparisons(self: *GithubBackend, bytes: []const u8, sha: []const u8, number: i64) !void {
+        if (self.ctx.config.check_only) {
+            std.debug.print("would record comparison build {d} in {s}\n", .{ number, comparison.comparisons_path });
+            return;
+        }
+        _ = try commitFile(self.ctx, comparison.comparisons_path, try self.allocator.print("Record comparison build {d}", .{number}), bytes, sha);
+        std.log.info("recorded comparison build {d}", .{number});
     }
 
     fn uploadDashboard(self: *GithubBackend, history: Blob, state: *State) !void {
         return publishDashboard(self.ctx, history, state);
     }
 
-    fn notify(self: *GithubBackend, text: []const u8) !void {
+    pub fn notify(self: *GithubBackend, topic: []const u8, text: []const u8) !void {
         if (self.ctx.config.check_only) {
-            std.debug.print("topic: {s}\n{s}\n\n", .{ publishing_topic, text });
+            std.debug.print("topic: {s}\n{s}\n\n", .{ topic, text });
             return;
         }
-        try self.zclient.slackIncoming("benchmarks", publishing_topic, text);
+        try self.zclient.slackIncoming("benchmarks", topic, text);
     }
 
-    fn save(self: *GithubBackend, state: State) !void {
+    pub fn save(self: *GithubBackend, state: State) !void {
         if (self.ctx.config.check_only) return;
         try saveState(self.allocator, self.ctx.io, self.ctx.config.state_path, state);
     }
@@ -394,6 +430,7 @@ fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
     var config = Config{
         .zulip = try zulip.Config.fromEnv(env),
         .github_token = env.get("GITHUB_TOKEN") orelse return error.MissingGithubToken,
+        .buildkite_token = env.get("BUILDKITE_TOKEN") orelse "",
         .state_path = try allocator.print("{s}/.local/state/benchmark-worker/state.json", .{home}),
     };
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
@@ -868,7 +905,7 @@ fn refuseAttempt(backend: anytype, state: *State, workflow_run: WorkflowRun, rea
     const text = try backend.allocator.print("**Benchmark results refused** · [run {d}]({s}) attempt {d} · `{t}`", .{
         workflow_run.id, try runUrl(backend.allocator, workflow_run), workflow_run.run_attempt, reason,
     });
-    backend.notify(text) catch |err| noteFailure(failure, "posting a refusal", err);
+    backend.notify(publishing_topic, text) catch |err| noteFailure(failure, "posting a refusal", err);
 }
 
 fn runUrl(allocator: Allocator, workflow_run: WorkflowRun) ![]const u8 {
@@ -1028,7 +1065,7 @@ fn extractResults(allocator: Allocator, log: []const u8) ![]u8 {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS`, optionally `.` and 1-9 digits, then `Z`.
-fn isIsoUtcTimestamp(text: []const u8) bool {
+pub fn isIsoUtcTimestamp(text: []const u8) bool {
     if (parseTimestampSec(text) == null) return false;
     var rest = text[19..];
     if (rest.len > 0 and rest[0] == '.') {
@@ -1101,7 +1138,7 @@ fn validateHistoryEntries(allocator: Allocator, entries: []const std.json.Value)
 }
 
 /// Depth and string rules over the whole document, iteratively.
-fn validateTree(allocator: Allocator, root: std.json.Value) !void {
+pub fn validateTree(allocator: Allocator, root: std.json.Value) !void {
     const Item = struct { value: std.json.Value, depth: usize };
     var pending: std.ArrayList(Item) = .empty;
     defer pending.deinit(allocator);
@@ -1137,14 +1174,14 @@ fn isSafeResultsString(text: []const u8) bool {
     return true;
 }
 
-fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+pub fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     return switch (object.get(name) orelse return null) {
         .string => |text| text,
         else => null,
     };
 }
 
-fn isFiniteNumber(value: std.json.Value) bool {
+pub fn isFiniteNumber(value: std.json.Value) bool {
     return switch (value) {
         .integer => true,
         .float => |number| std.math.isFinite(number),
@@ -1155,7 +1192,7 @@ fn isFiniteNumber(value: std.json.Value) bool {
 
 /// The history file as JSON values, numbers kept as their text so writing
 /// it back changes no byte. Must be an array of objects.
-fn parseHistoryDocument(allocator: Allocator, bytes: []const u8) !std.json.Array {
+pub fn parseHistoryDocument(allocator: Allocator, bytes: []const u8) !std.json.Array {
     const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidHistory,
@@ -1222,7 +1259,7 @@ fn insertionIndex(history: []const std.json.Value, entry: std.json.Value) usize 
 
 /// `value` as Python's `json.dumps(value, indent=2)` writes it, plus "\n".
 /// Numbers are written as their original text.
-fn pythonJsonAlloc(allocator: Allocator, value: std.json.Value) ![]u8 {
+pub fn pythonJsonAlloc(allocator: Allocator, value: std.json.Value) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     try writePythonJson(allocator, &out.writer, value);
@@ -1383,15 +1420,15 @@ fn fetchBlobSha(ctx: Ctx, comptime path: []const u8) ![]const u8 {
     return meta.sha;
 }
 
-/// Commits `bytes` as the history on top of blob `sha`; returns the new
+/// Commits `bytes` as the file `path` on top of its blob `sha`; returns the new
 /// blob sha. `error.HistoryConflict` when the file moved on meanwhile.
-fn commitHistory(ctx: Ctx, bytes: []const u8, sha: []const u8, run_id: i64) ![]const u8 {
+fn commitFile(ctx: Ctx, comptime path: []const u8, message: []const u8, bytes: []const u8, sha: []const u8) ![]const u8 {
     const allocator = ctx.allocator;
     const encoder = std.base64.standard.Encoder;
     const encoded = try allocator.alloc(u8, encoder.calcSize(bytes.len));
     _ = encoder.encode(encoded, bytes);
     const payload = try std.json.Stringify.valueAlloc(allocator, .{
-        .message = try allocator.print("Record benchmark run {d}", .{run_id}),
+        .message = message,
         .content = encoded,
         .sha = sha,
         .branch = "main",
@@ -1403,7 +1440,7 @@ fn commitHistory(ctx: Ctx, bytes: []const u8, sha: []const u8, run_id: i64) ![]c
         .{ .name = "Content-Type", .value = "application/json" },
         .{ .name = "X-GitHub-Api-Version", .value = "2026-03-10" },
     };
-    const reply = try httpRequest(allocator, ctx.client, .PUT, benchmarks_contents_url ++ history_path, &headers, payload, 4 * 1024 * 1024);
+    const reply = try httpRequest(allocator, ctx.client, .PUT, benchmarks_contents_url ++ path, &headers, payload, 4 * 1024 * 1024);
     if (reply.status == 409 or reply.status == 422) return error.HistoryConflict;
     if (reply.status < 200 or reply.status >= 300) {
         std.log.warn("GitHub PUT failed with HTTP status {d}", .{reply.status});
@@ -1767,7 +1804,7 @@ test "state is missing-null, atomically saved, and corrupt state fails closed" {
     // The on-disk shape is the cursor plus the missing-report, failed-run,
     // refused-run and dashboard markers (null until checkpointed).
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024));
-    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null,\"checked_attempts\":null,\"dashboard_history_sha\":null,\"dashboard_index_sha\":null,\"publish_failing\":false}", raw);
+    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null,\"checked_attempts\":null,\"dashboard_history_sha\":null,\"dashboard_index_sha\":null,\"publish_failing\":false,\"last_comparison_build\":0}", raw);
 
     // The temp file was renamed into place, not left behind.
     const tmp_path = try alloc.print("{s}.tmp", .{path});
@@ -2852,6 +2889,8 @@ const FakeBackend = struct {
     notices: std.ArrayList([]const u8) = .empty,
     saves: usize = 0,
     summarized: ?[]const u8 = null,
+    /// Buildkite's comparison builds; null when it does not answer.
+    builds: ?[]const comparison.Build = &.{},
 
     fn listRuns(self: *FakeBackend) ![]const WorkflowRun {
         return self.runs;
@@ -2894,11 +2933,21 @@ const FakeBackend = struct {
         try self.save(state.*);
     }
 
-    fn notify(self: *FakeBackend, text: []const u8) !void {
+    pub fn listBuilds(self: *FakeBackend) ![]const comparison.Build {
+        return self.builds orelse error.BuildkiteHttpStatus;
+    }
+
+    pub fn fetchComparisons(_: *FakeBackend) !Blob {
+        return .{ .sha = "comparisons-0", .bytes = "[]" };
+    }
+
+    pub fn commitComparisons(_: *FakeBackend, _: []const u8, _: []const u8, _: i64) !void {}
+
+    pub fn notify(self: *FakeBackend, _: []const u8, text: []const u8) !void {
         try self.notices.append(self.allocator, try self.allocator.dupe(u8, text));
     }
 
-    fn save(self: *FakeBackend, state: State) !void {
+    pub fn save(self: *FakeBackend, state: State) !void {
         _ = state;
         self.saves += 1;
     }
@@ -3125,4 +3174,26 @@ test "tick: a failed upload after a commit is retried next tick, the shas record
     // Unchanged since: no upload.
     try tick(&fake, &state);
     try testing.expectEqual(@as(usize, 2), fake.uploads);
+}
+
+test "tick: a comparison that cannot be read fails the tick after everything else ran" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var state = State{ .last_timestamp = "" };
+    const runs = [_]WorkflowRun{fakeRun(333, 1)};
+    var fake: FakeBackend = .{ .allocator = alloc, .runs = &runs, .history_bytes = fake_history, .builds = null, .outcomes = &.{
+        .{ .run_id = 333, .results = fake_results },
+    } };
+    try testing.expectError(error.BuildkiteHttpStatus, tick(&fake, &state));
+    try testing.expectEqual(@as(usize, 1), fake.commits);
+    try testing.expectEqual(@as(usize, 1), fake.uploads);
+    try testing.expect(fake.summarized != null);
+    try testing.expectEqual(@as(usize, 1), fake.notices.items.len);
+
+    // The next build that failed is posted, and its number kept.
+    fake.builds = &.{.{ .number = 1, .state = "failed" }};
+    try tick(&fake, &state);
+    try testing.expectEqual(@as(i64, 1), state.last_comparison_build);
+    try testing.expectEqual(@as(usize, 2), fake.notices.items.len);
 }
