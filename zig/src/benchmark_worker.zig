@@ -1036,8 +1036,9 @@ test "httpRequest returns a redirect as its status and does not follow it" {
     try testing.expectEqualStrings("302 ", outcome.body.?);
     try testing.expectEqual(@as(usize, 1), outcome.count);
     try testing.expect(mem.find(u8, outcome.request, "Authorization: Bearer mock-token-123") != null);
-    // The job of `worker_user_agent`: one header, not a second beside the client's own.
+    // One header with our name, not a second beside the client's own.
     try testing.expectEqual(@as(usize, 1), mem.count(u8, outcome.request, "ser-agent: ") + mem.count(u8, outcome.request, "ser-Agent: "));
+    try testing.expect(mem.find(u8, outcome.request, ": " ++ worker_user_agent ++ "\r\n") != null);
 }
 
 test "httpRequest refuses a body over its limit" {
