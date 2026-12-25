@@ -12,7 +12,7 @@ Any other address under `/dependencyReport/` is served from the bucket.
 
 It also serves the benchmark dashboard that `benchmark-worker` uploads:
 `/benchmarks/` and `/benchmarks/<YYYY-MM-DD>` show `benchmarks/index.html`, and
-`/benchmarks/data/history.json` is the history it reads. Nothing else under
+`/benchmarks/data/history.json` and `/benchmarks/data/comparisons.json` are the data it reads. Nothing else under
 `/benchmarks/` is served. The Worker
 holds no key: it reads the bucket through a binding, which could also write, but
 the code only reads. Cloudflare Access asks for the GitHub login on
