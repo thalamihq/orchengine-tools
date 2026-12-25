@@ -687,11 +687,11 @@ Access.
 
 With `BUILDKITE_TOKEN` it also reads the daily comparison of `main` with a fixed
 reference commit from the Buildkite pipeline `orchengine-benchmark`. It records
-each new result in `data/comparisons.json` and posts one message to the
-`Benchmark comparison` topic of `#benchmarks`: the benchmarks that are worse than
-their limit, or that there are none. A failed build is posted too.
-The first run with the token, or without a state file, posts the last 20 builds.
-`data/comparisons.json` must exist before that.
+each new result in `data/comparisons.json`, uploads that file for the dashboard
+and posts one message to the `Benchmark comparison` topic of `#benchmarks`: the
+benchmarks that are worse than their limit, or that there are none. A failed
+build is posted too. The first run with the token, or without a state file,
+posts the last 20 builds. `data/comparisons.json` must exist before that.
 [Daily benchmark comparison](https://github.com/thalamihq/orchengine/blob/main/docs/daily-comparison.md)
 explains the numbers.
 

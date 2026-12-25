@@ -30,7 +30,7 @@
 //!    summaries use the history fetched again. Either way the summaries still
 //!    run, the first failure of an episode is posted once to Zulip, and the
 //!    tick exits non-zero; the next tick retries.
-//! 2. Comparisons. Records and posts each new build of the daily comparison with
+//! 2. Comparisons. Records, posts and uploads each new build of the daily comparison with
 //!    a fixed reference commit (`benchmark_comparison.zig`), when BUILDKITE_TOKEN
 //!    is set. Its errors count as publish failures.
 //! 3. Summaries. Posts each new history entry as the first message of its
@@ -41,7 +41,7 @@
 //!
 //! State (`{"last_timestamp", "last_missing_report_for", "last_failed_run_id",
 //! "checked_attempts", "dashboard_history_sha", "dashboard_index_sha",
-//! "publish_failing", "last_comparison_build"}`; the markers are null (false) until checkpointed, and
+//! "publish_failing", "dashboard_comparisons_sha", "last_comparison_build"}`; the markers are null (false) until checkpointed, and
 //! older files without them parse that way):
 //!   * No cursor: bootstrap at the latest entry, post no summaries. The
 //!     failed-run and stale checks below still apply.
@@ -211,6 +211,8 @@ pub const State = struct {
     /// Set when a publish failure was announced on Zulip, cleared by the next
     /// tick that publishes without one: one message per failure episode.
     publish_failing: bool = false,
+    /// Blob sha of `data/comparisons.json` last uploaded; null until the first upload.
+    dashboard_comparisons_sha: ?[]const u8 = null,
     /// Newest comparison build that was posted or passed over; 0 before the first.
     last_comparison_build: i64 = 0,
 };
@@ -331,9 +333,10 @@ const GithubBackend = struct {
         return new_sha;
     }
 
-    pub fn listBuilds(self: *GithubBackend) ![]const comparison.Build {
+    /// Null without a token.
+    pub fn listBuilds(self: *GithubBackend) !?[]const comparison.Build {
         const token = self.ctx.config.buildkite_token;
-        if (token.len == 0) return &.{};
+        if (token.len == 0) return null;
         const authorization = try mem.concat(self.allocator, u8, &.{ "Bearer ", token });
         const headers = [_]std.http.Header{.{ .name = "Authorization", .value = authorization }};
         const reply = try httpRequest(self.allocator, self.ctx.client, .GET, comparison.builds_url, &headers, null, 8 * 1024 * 1024);
@@ -341,7 +344,7 @@ const GithubBackend = struct {
             std.log.warn("Buildkite answered HTTP {d}; 401 and 403 mean that BUILDKITE_TOKEN is wrong or lacks read_builds", .{reply.status});
             return error.BuildkiteHttpStatus;
         }
-        return comparison.parseBuilds(self.allocator, reply.body);
+        return try comparison.parseBuilds(self.allocator, reply.body);
     }
 
     pub fn fetchComparisons(self: *GithubBackend) !Blob {
@@ -355,6 +358,15 @@ const GithubBackend = struct {
         }
         _ = try commitFile(self.ctx, comparison.comparisons_path, try self.allocator.print("Record comparison build {d}", .{number}), bytes, sha);
         std.log.info("recorded comparison build {d}", .{number});
+    }
+
+    pub fn uploadComparisons(self: *GithubBackend, bytes: []const u8) !void {
+        if (self.ctx.config.check_only) {
+            std.debug.print("would upload {s} to {s}\n", .{ comparison.comparisons_path, dashboard_url });
+            return;
+        }
+        try uploadObject(self.ctx, comparison.comparisons_path, bytes, "application/json");
+        std.log.info("published {s}", .{comparison.comparisons_path});
     }
 
     fn uploadDashboard(self: *GithubBackend, history: Blob, state: *State) !void {
@@ -1127,7 +1139,7 @@ fn validateResults(allocator: Allocator, root: std.json.Value, workflow_run: Wor
 /// The injection rules of `validateResults` that every history entry must
 /// pass before the dashboard is uploaded: depth and strings. Older entries
 /// may lack the fields new results need, so those are not required here.
-fn validateHistoryEntries(allocator: Allocator, entries: []const std.json.Value) !void {
+pub fn validateHistoryEntries(allocator: Allocator, entries: []const std.json.Value) !void {
     for (entries, 0..) |entry, index| {
         validateTree(allocator, entry) catch |err| {
             if (err == error.OutOfMemory) return err;
@@ -1804,7 +1816,7 @@ test "state is missing-null, atomically saved, and corrupt state fails closed" {
     // The on-disk shape is the cursor plus the missing-report, failed-run,
     // refused-run and dashboard markers (null until checkpointed).
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024));
-    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null,\"checked_attempts\":null,\"dashboard_history_sha\":null,\"dashboard_index_sha\":null,\"publish_failing\":false,\"last_comparison_build\":0}", raw);
+    try std.testing.expectEqualStrings("{\"last_timestamp\":\"2026-12-08T05:00:00.000Z\",\"last_missing_report_for\":null,\"last_failed_run_id\":null,\"checked_attempts\":null,\"dashboard_history_sha\":null,\"dashboard_index_sha\":null,\"publish_failing\":false,\"dashboard_comparisons_sha\":null,\"last_comparison_build\":0}", raw);
 
     // The temp file was renamed into place, not left behind.
     const tmp_path = try alloc.print("{s}.tmp", .{path});
@@ -2933,13 +2945,15 @@ const FakeBackend = struct {
         try self.save(state.*);
     }
 
-    pub fn listBuilds(self: *FakeBackend) ![]const comparison.Build {
+    pub fn listBuilds(self: *FakeBackend) !?[]const comparison.Build {
         return self.builds orelse error.BuildkiteHttpStatus;
     }
 
     pub fn fetchComparisons(_: *FakeBackend) !Blob {
         return .{ .sha = "comparisons-0", .bytes = "[]" };
     }
+
+    pub fn uploadComparisons(_: *FakeBackend, _: []const u8) !void {}
 
     pub fn commitComparisons(_: *FakeBackend, _: []const u8, _: []const u8, _: i64) !void {}
 

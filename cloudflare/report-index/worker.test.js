@@ -60,6 +60,7 @@ const objects = [
     body: "[]",
     type: "application/json",
   },
+  { key: "benchmarks/data/comparisons.json", size: 3, uploaded: "2026-12-22T11:00:00Z", body: "[1]", type: "application/json" },
   { key: "benchmarks/other.html", size: 1, uploaded: "2026-12-22T11:00:00Z" },
 ];
 
@@ -156,6 +157,7 @@ describe("report index", () => {
     const history = await get("/benchmarks/data/history.json");
     expect(history.headers.get("Content-Type")).toBe("application/json");
     expect(await history.text()).toBe("[]");
+    expect(await (await get("/benchmarks/data/comparisons.json")).text()).toBe("[1]");
     const bare = await get("/benchmarks");
     expect(bare.status).toBe(301);
     expect(bare.headers.get("Location")).toBe("https://reports.thalamihq.com/benchmarks/");

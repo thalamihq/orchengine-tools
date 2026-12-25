@@ -9,7 +9,8 @@
 //!
 //! The cursor `State.last_comparison_build` moves after each message, so an error
 //! leaves the build for the next tick. A build recorded before such an error is
-//! not recorded twice.
+//! not recorded twice. Then the file is uploaded for the dashboard if it differs
+//! from the one last uploaded.
 
 const std = @import("std");
 const mem = std.mem;
@@ -52,10 +53,26 @@ pub fn parseBuilds(allocator: Allocator, body: []const u8) ![]const Build {
     };
 }
 
+/// Handles the new builds, then uploads the record if it changed. Does nothing when
+/// the backend has no access to Buildkite.
+pub fn publish(backend: anytype, state: *worker.State) !void {
+    const builds: []const Build = try backend.listBuilds() orelse return;
+    try publishBuilds(backend, builds, state);
+    const file: worker.Blob = try backend.fetchComparisons();
+    if (state.dashboard_comparisons_sha) |uploaded| {
+        if (mem.eql(u8, uploaded, file.sha)) return;
+    }
+    // The dashboard renders the entries as HTML.
+    const document = try worker.parseHistoryDocument(backend.allocator, file.bytes);
+    try worker.validateHistoryEntries(backend.allocator, document.items);
+    try backend.uploadComparisons(file.bytes);
+    state.dashboard_comparisons_sha = file.sha;
+    try backend.save(state.*);
+}
+
 /// Handles the finished builds after the cursor. `builds` is newest first, as
 /// Buildkite lists them. `backend` does the I/O.
-pub fn publish(backend: anytype, state: *worker.State) !void {
-    const builds: []const Build = try backend.listBuilds();
+fn publishBuilds(backend: anytype, builds: []const Build, state: *worker.State) !void {
     var index = builds.len;
     while (index > 0) {
         index -= 1;
@@ -90,7 +107,8 @@ fn publishResult(backend: anytype, build: Build) !void {
 }
 
 /// The build's result, checked: strings and depth as in `worker.validateTree`,
-/// the commit is the build's, and each benchmark has what the message reads.
+/// the commit is the build's, and each benchmark has what the message and the
+/// dashboard read.
 /// Numbers keep their text.
 fn readResult(allocator: Allocator, build: Build) !std.json.ObjectMap {
     if (build.meta_data != .object) return error.ResultMissing;
@@ -110,8 +128,12 @@ fn readResult(allocator: Allocator, build: Build) !std.json.ObjectMap {
     if (benchmarks != .array or benchmarks.array.items.len == 0) return error.ResultBadBenchmarks;
     for (benchmarks.array.items) |item| {
         if (item != .object) return error.ResultBadBenchmarks;
-        if (worker.stringField(item.object, "name") == null) return error.ResultBadBenchmarks;
-        if (!worker.isFiniteNumber(item.object.get("change_pct") orelse .null)) return error.ResultBadBenchmarks;
+        for ([_][]const u8{ "name", "unit" }) |field| {
+            if (worker.stringField(item.object, field) == null) return error.ResultBadBenchmarks;
+        }
+        for ([_][]const u8{ "reference", "value", "change_pct" }) |field| {
+            if (!worker.isFiniteNumber(item.object.get(field) orelse .null)) return error.ResultBadBenchmarks;
+        }
         const worse = item.object.get("worse") orelse return error.ResultBadBenchmarks;
         if (worse != .bool) return error.ResultBadBenchmarks;
         // Only a benchmark without a limit has null here, and it is never worse.
@@ -188,23 +210,27 @@ const test_reference = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// Buildkite and GitHub in memory. An error in `notify_error` is given once.
 const FakeBackend = struct {
     allocator: Allocator,
-    builds: []const Build,
+    builds: ?[]const Build,
     comparisons: []const u8 = "[]\n",
+    uploaded: std.ArrayList([]const u8) = .empty,
     commits: usize = 0,
     messages: std.ArrayList([]const u8) = .empty,
     saves: usize = 0,
     notify_error: ?anyerror = null,
 
-    fn listBuilds(self: *FakeBackend) ![]const Build {
+    fn listBuilds(self: *FakeBackend) !?[]const Build {
         return self.builds;
     }
     fn fetchComparisons(self: *FakeBackend) !worker.Blob {
-        return .{ .sha = "sha", .bytes = self.comparisons };
+        return .{ .sha = try self.allocator.print("sha-{d}", .{self.commits}), .bytes = self.comparisons };
     }
     fn commitComparisons(self: *FakeBackend, bytes: []const u8, sha: []const u8, number: i64) !void {
         _ = .{ sha, number };
         self.comparisons = bytes;
         self.commits += 1;
+    }
+    fn uploadComparisons(self: *FakeBackend, bytes: []const u8) !void {
+        try self.uploaded.append(self.allocator, bytes);
     }
     fn notify(self: *FakeBackend, to: []const u8, text: []const u8) !void {
         try testing.expectEqualStrings(topic, to);
@@ -231,9 +257,9 @@ fn testBuild(allocator: Allocator, number: i64, build_state: []const u8, benchma
 
 const good_benchmarks = "[{\"name\":\"core_instructions\",\"unit\":\"instructions\",\"reference\":100,\"value\":100.04,\"change_pct\":0.04,\"limit_pct\":0.1,\"worse\":false}]";
 const worse_benchmarks =
-    "[{\"name\":\"core_instructions\",\"change_pct\":3.2,\"limit_pct\":0.1,\"worse\":true}," ++
-    "{\"name\":\"sqlite_run_p99_ms\",\"change_pct\":40,\"limit_pct\":null,\"worse\":false}," ++
-    "{\"name\":\"sqlite_highest_rate\",\"change_pct\":-7.5,\"limit_pct\":5,\"worse\":true}]";
+    "[{\"name\":\"core_instructions\",\"unit\":\"u\",\"reference\":1,\"value\":1,\"change_pct\":3.2,\"limit_pct\":0.1,\"worse\":true}," ++
+    "{\"name\":\"sqlite_run_p99_ms\",\"unit\":\"u\",\"reference\":1,\"value\":1,\"change_pct\":40,\"limit_pct\":null,\"worse\":false}," ++
+    "{\"name\":\"sqlite_highest_rate\",\"unit\":\"u\",\"reference\":1,\"value\":1,\"change_pct\":-7.5,\"limit_pct\":5,\"worse\":true}]";
 
 test "each finished build is recorded and posted once, oldest first, up to one that still runs" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -297,7 +323,8 @@ test "a result that breaks a rule is refused with a message and not recorded" {
         .{ .build = other_commit, .reason = "ResultBadCommit" },
         .{ .build = .{ .number = 1, .state = "passed", .commit = test_commit }, .reason = "ResultMissing" },
         .{ .build = try testBuild(alloc, 1, "passed", "[]"), .reason = "ResultBadBenchmarks" },
-        .{ .build = try testBuild(alloc, 1, "passed", "[{\"name\":\"a\",\"change_pct\":1,\"limit_pct\":null,\"worse\":true}]"), .reason = "ResultBadBenchmarks" },
+        .{ .build = try testBuild(alloc, 1, "passed", "[{\"name\":\"a\",\"unit\":\"u\",\"reference\":1,\"value\":1,\"change_pct\":1,\"limit_pct\":null,\"worse\":true}]"), .reason = "ResultBadBenchmarks" },
+        .{ .build = try testBuild(alloc, 1, "passed", "[{\"name\":\"a\",\"unit\":\"u\",\"value\":1,\"change_pct\":1,\"limit_pct\":1,\"worse\":false}]"), .reason = "ResultBadBenchmarks" },
         .{ .build = try testBuild(alloc, 1, "passed", "[{\"name\":\"`[x](y)\",\"change_pct\":1,\"limit_pct\":1,\"worse\":true}]"), .reason = "ResultsUnsafeString" },
         .{ .build = try testBuild(alloc, 1, "passed", "[{"), .reason = "ResultInvalidJson" },
     };
@@ -309,6 +336,27 @@ test "a result that breaks a rule is refused with a message and not recorded" {
         try testing.expectEqual(@as(i64, 1), state.last_comparison_build);
         try testing.expect(mem.find(u8, fake.messages.items[0], case.reason) != null);
     }
+}
+
+test "the record is uploaded when it changed, and only when it is safe to show" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const builds = [_]Build{try testBuild(alloc, 1, "passed", good_benchmarks)};
+    var fake: FakeBackend = .{ .allocator = alloc, .builds = null };
+    var state: worker.State = .{ .last_timestamp = "" };
+    try publish(&fake, &state); // without Buildkite
+    try testing.expectEqual(@as(usize, 0), fake.uploaded.items.len);
+    fake.builds = &builds;
+    try publish(&fake, &state);
+    try publish(&fake, &state);
+    try testing.expectEqual(@as(usize, 1), fake.uploaded.items.len);
+    try testing.expectEqualStrings(fake.comparisons, fake.uploaded.items[0]);
+
+    fake.comparisons = "[{\"name\":\"<b>\"}]";
+    fake.commits += 1;
+    try testing.expectError(error.HistoryUnsafe, publish(&fake, &state));
+    try testing.expectEqual(@as(usize, 1), fake.uploaded.items.len);
 }
 
 test "parseBuilds reads Buildkite's build list" {

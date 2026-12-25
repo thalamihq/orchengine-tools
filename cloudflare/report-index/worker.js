@@ -9,6 +9,7 @@
 // It also serves the benchmark dashboard, which `benchmark-worker` uploads:
 //   /benchmarks/ and /benchmarks/<YYYY-MM-DD>   the page `benchmarks/index.html`
 //   /benchmarks/data/history.json                the history it reads
+//   /benchmarks/data/comparisons.json            the comparisons it reads
 //
 // It reads the bucket through the `REPORTS` binding and holds no key. The binding
 // could write too; this code only reads. Cloudflare Access asks for the login on
@@ -42,7 +43,9 @@ export default {
     if (path === "/benchmarks/" || benchmarkDay.test(path)) {
       return object(env.REPORTS, "benchmarks/index.html", request, dashboardPolicy);
     }
-    if (path === "/benchmarks/data/history.json") return object(env.REPORTS, "benchmarks/data/history.json", request);
+    if (path === "/benchmarks/data/history.json" || path === "/benchmarks/data/comparisons.json") {
+      return object(env.REPORTS, path.slice(1), request);
+    }
     if (path === "/dependencyReport" || /^\/dependencyReport\/pr-[0-9]+$/.test(path)) {
       return Response.redirect(`${url.origin}${path}/`, 301);
     }
