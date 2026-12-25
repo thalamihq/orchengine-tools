@@ -24,6 +24,7 @@ const build_page_url = pipeline_url ++ "/builds/";
 const result_key = "benchmark-comparison";
 /// Benchmarks named in one message; the build page has all of them.
 const listed_max = 20;
+const clock_difference_max_sec = 10 * 60;
 
 pub const Build = struct {
     number: i64,
@@ -76,7 +77,7 @@ pub fn publish(backend: anytype, state: *worker.State) !void {
 
 fn publishResult(backend: anytype, build: Build) !void {
     const allocator = backend.allocator;
-    const result = readResult(allocator, build) catch |err| {
+    const result = readResult(allocator, build, backend.nowSec()) catch |err| {
         if (err == error.OutOfMemory) return err;
         std.log.warn("refusing the result of comparison build {d}: {t}", .{ build.number, err });
         return backend.notify(topic, try formatFailure(allocator, build, try allocator.print("its result was refused: `{t}`", .{err})));
@@ -95,7 +96,7 @@ fn publishResult(backend: anytype, build: Build) !void {
 /// the commit is the build's, and each benchmark has what the message and the
 /// dashboard read.
 /// Numbers keep their text.
-fn readResult(allocator: Allocator, build: Build) !std.json.ObjectMap {
+fn readResult(allocator: Allocator, build: Build, now_sec: i64) !std.json.ObjectMap {
     if (build.meta_data != .object) return error.ResultMissing;
     const text = worker.stringField(build.meta_data.object, result_key) orelse return error.ResultMissing;
     const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, text, .{ .parse_numbers = false }) catch |err| switch (err) {
@@ -109,6 +110,8 @@ fn readResult(allocator: Allocator, build: Build) !std.json.ObjectMap {
     if (!isCommit(worker.stringField(value.object, "reference") orelse "")) return error.ResultBadCommit;
     const timestamp = worker.stringField(value.object, "timestamp") orelse return error.ResultBadTimestamp;
     if (!worker.isIsoUtcTimestamp(timestamp)) return error.ResultBadTimestamp;
+    // A date in the future would hide that later results are missing.
+    if ((worker.parseTimestampSec(timestamp) orelse return error.ResultBadTimestamp) > now_sec + clock_difference_max_sec) return error.ResultBadTimestamp;
     const benchmarks = value.object.get("benchmarks") orelse return error.ResultBadBenchmarks;
     if (benchmarks != .array or benchmarks.array.items.len == 0) return error.ResultBadBenchmarks;
     for (benchmarks.array.items) |item| {
@@ -201,9 +204,14 @@ const FakeBackend = struct {
     messages: std.ArrayList([]const u8) = .empty,
     saves: usize = 0,
     notify_error: ?anyerror = null,
+    /// The time of the results of `testBuild`.
+    now_sec: i64 = 1798176600,
 
     fn listBuilds(self: *FakeBackend) ![]const Build {
         return self.builds;
+    }
+    fn nowSec(self: *FakeBackend) i64 {
+        return self.now_sec;
     }
     fn fetchSha(_: *FakeBackend, _: []const u8) ![]const u8 {
         return "sha";
@@ -281,6 +289,19 @@ test "each finished build is recorded and posted once, oldest first, up to one t
     try testing.expectEqual(@as(usize, 3), entries.items.len);
     // The numbers keep the text the build wrote.
     try testing.expect(mem.find(u8, fake.comparisons, "\"value\": 100.04,") != null);
+}
+
+test "a result from the future is refused, because it would hide that later ones are missing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const builds = [_]Build{try testBuild(alloc, 1, "passed", good_benchmarks)};
+    var fake: FakeBackend = .{ .allocator = alloc, .builds = &builds };
+    fake.now_sec -= clock_difference_max_sec + 1;
+    var state: worker.State = .{};
+    try publish(&fake, &state);
+    try testing.expectEqual(@as(usize, 0), fake.commits);
+    try testing.expect(mem.find(u8, fake.messages.items[0], "ResultBadTimestamp") != null);
 }
 
 test "a message that fails is posted by the next tick, without a second record" {
