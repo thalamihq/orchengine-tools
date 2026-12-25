@@ -668,32 +668,25 @@ A systemd user timer runs it every 5 minutes. The state is in
 
 ## benchmark-worker
 
-Records the nightly benchmark runs of `thalamihq/orchengine`, publishes the
-dashboard, and posts summaries to the `#benchmarks` Zulip stream. It holds the
-keys that write the history and the dashboard, so CI does not.
-`src/benchmark_worker.zig` describes the rules.
+Records the daily comparison of `thalamihq/orchengine`'s `main` with a fixed
+reference commit, publishes the dashboard, and posts to the `#benchmarks` Zulip
+stream. It holds the keys that write the record and the dashboard, so CI does
+not. `src/benchmark_worker.zig` describes the rules.
 
-The `benchmark.yml` workflow hands its results over in the log of its
-`Hand over the benchmark results` job, as one line
-`benchmark-results-base64: <base64>`. For each new completed scheduled or
-manual run on `main`, the worker reads that line, checks the results strictly
-(the dashboard renders them as HTML), and commits them to
-`data/history.json` of `thalamihq/orchengine-benchmarks`. Results it refuses, and
-logs that are gone, are not tried again until the run is re-run. When the history
-or `index.html` there changed and every history entry passes the same injection
-rules, it uploads both to the report store, where
-`https://reports.thalamihq.com/benchmarks/` serves them behind Cloudflare
-Access.
-
-With `BUILDKITE_TOKEN` it also reads the daily comparison of `main` with a fixed
-reference commit from the Buildkite pipeline `orchengine-benchmark`. It records
-each new result in `data/comparisons.json`, uploads that file for the dashboard
-and posts one message to the `Benchmark comparison` topic of `#benchmarks`: the
-benchmarks that are worse than their limit, or that there are none. A failed
-build is posted too. The first run with the token, or without a state file,
-posts the last 20 builds. `data/comparisons.json` must exist before that.
+It reads the finished builds of the Buildkite pipeline `orchengine-benchmark`,
+checks each new result strictly (the dashboard renders it as HTML), adds it to
+`data/comparisons.json` of `thalamihq/orchengine-benchmarks`, and posts one message
+to the `Benchmark comparison` topic: the benchmarks that are worse than their
+limit, or that there are none. A failed build is posted too, and so is a record
+with nothing new for 48 hours. The first run without a state file posts the last
+20 builds. `data/comparisons.json` must exist before that.
 [Daily benchmark comparison](https://github.com/thalamihq/orchengine/blob/main/docs/daily-comparison.md)
 explains the numbers.
+
+When a data file or `index.html` there changed, it uploads the file to the report
+store, where `https://reports.thalamihq.com/benchmarks/` serves it behind
+Cloudflare Access. `data/history.json` holds the results from before the
+comparison, and nothing adds to it.
 
 It needs `curl` 8.3 or newer. Build it from `main`:
 
@@ -706,8 +699,7 @@ install -m 755 zig-out/bin/benchmark-worker ~/.local/bin/
 `~/.config/benchmark-worker/env`, readable only by its user (`chmod 600`):
 
 ```sh
-# Fine-grained token: thalamihq/orchengine Actions read, and
-# thalamihq/orchengine-benchmarks Contents read and write.
+# Fine-grained token: thalamihq/orchengine-benchmarks Contents read and write.
 GITHUB_TOKEN=
 ZULIP_SERVER=
 ZULIP_EMAIL=
@@ -717,7 +709,7 @@ REPORT_STORE_URL=https://ACCOUNT_ID.r2.cloudflarestorage.com/ci-reports
 # Key that can read and write objects in this bucket only.
 REPORT_STORE_KEY_ID=
 REPORT_STORE_KEY_SECRET=
-# Optional: Buildkite API token with only read_builds, for the daily comparison.
+# Buildkite API token with only read_builds.
 BUILDKITE_TOKEN=
 ```
 
@@ -758,10 +750,6 @@ set -a; . ~/.config/benchmark-worker/env; set +a
 ~/.local/bin/benchmark-worker --check-only
 ```
 
-Besides the summaries, it posts to the `Benchmark publishing` topic of
-`#benchmarks`: one message when it refuses a run attempt (the run link and the
-reason, nothing from the results), and one when publishing starts failing, not
-again until a tick publishes without failing. A publish failure never stops the
-summaries: an error on one run leaves the next runs and the dashboard going, a
-conflicting or failed commit skips the rest of publishing, and either way the
-unit exits non-zero and the next tick retries.
+When a step starts failing, it posts one message to the `Benchmark publishing`
+topic of `#benchmarks`, and not again until a tick had no failure. The other steps
+still run, the unit exits non-zero, and the next tick retries.
