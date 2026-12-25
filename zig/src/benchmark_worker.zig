@@ -219,7 +219,7 @@ fn uploadIfChanged(backend: anytype, state: *const State, path: []const u8, cont
 
 fn reportMissing(backend: anytype, state: *State) !void {
     const document = try parseHistoryDocument(backend.allocator, try backend.fetchBytes(comparison.comparisons_path));
-    const latest = document.getLastOrNull() orelse return;
+    const latest = document.last() orelse return;
     const timestamp = stringField(latest.object, "timestamp") orelse return error.InvalidHistory;
     if (!missingReportDue(timestamp, state.last_missing_report_for, backend.nowSec())) return;
     try backend.notify(comparison.topic, try backend.allocator.print(
