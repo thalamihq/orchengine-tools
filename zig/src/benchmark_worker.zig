@@ -49,11 +49,12 @@ const dashboard_url = "https://reports.thalamihq.com/benchmarks/";
 const dashboard_key_prefix = "benchmarks/";
 
 /// What the dashboard at `dashboard_url` is made of. The data goes first, so a new
-/// page never reads data that is older than it needs.
-const dashboard_files = [_]struct { path: []const u8, content_type: []const u8 }{
-    .{ .path = comparison.comparisons_path, .content_type = json_type },
-    .{ .path = "data/history.json", .content_type = json_type },
-    .{ .path = "index.html", .content_type = "text/html; charset=utf-8" },
+/// page never reads data that is older than it needs. `name` is the field of
+/// `State.uploaded`.
+const dashboard_files = [_]struct { name: []const u8, path: []const u8, content_type: []const u8 }{
+    .{ .name = "comparisons", .path = comparison.comparisons_path, .content_type = json_type },
+    .{ .name = "history", .path = "data/history.json", .content_type = json_type },
+    .{ .name = "index", .path = "index.html", .content_type = "text/html; charset=utf-8" },
 };
 const json_type = "application/json";
 
@@ -96,9 +97,12 @@ const Ctx = struct {
 pub const State = struct {
     /// Timestamp of the newest comparison when a missing result was last posted.
     last_missing_report_for: ?[]const u8 = null,
-    /// Blob shas last uploaded, in the order of `dashboard_files`; null before
-    /// the first upload.
-    uploaded_shas: [dashboard_files.len]?[]const u8 = @splat(null),
+    /// Blob shas last uploaded; null before the first upload.
+    uploaded: struct {
+        comparisons: ?[]const u8 = null,
+        history: ?[]const u8 = null,
+        index: ?[]const u8 = null,
+    } = .{},
     /// Set when a failure was announced on Zulip, cleared by the next tick
     /// without one: one message per episode.
     publish_failing: bool = false,
@@ -181,23 +185,36 @@ fn announcePublishing(backend: anytype, state: *State, failure: ?anyerror) !void
     try backend.save(state.*);
 }
 
-/// Uploads the files whose blob is not the one last uploaded.
+/// Uploads the files whose blob is not the one last uploaded. A file that fails
+/// does not keep back the others; the first error is returned.
 fn uploadDashboard(backend: anytype, state: *State) !void {
-    for (dashboard_files, &state.uploaded_shas) |file, *uploaded| {
-        const sha: []const u8 = try backend.fetchSha(file.path);
-        if (uploaded.*) |last| {
-            if (mem.eql(u8, last, sha)) continue;
-        }
-        // The sha was read first: a commit in between is uploaded again next tick.
-        const bytes: []const u8 = try backend.fetchBytes(file.path);
-        if (mem.eql(u8, file.content_type, json_type)) {
-            const document = try parseHistoryDocument(backend.allocator, bytes);
-            for (document.items) |entry| try validateTree(backend.allocator, entry);
-        }
-        try backend.upload(file.path, bytes, file.content_type);
-        uploaded.* = sha;
-        try backend.save(state.*);
+    var first: ?anyerror = null;
+    inline for (dashboard_files) |file| {
+        uploadIfChanged(backend, state, file.path, file.content_type, &@field(state.uploaded, file.name)) catch |err| {
+            std.log.warn("{s} was not uploaded: {t}", .{ file.path, err });
+            if (first == null) first = err;
+        };
     }
+    if (first) |err| return err;
+}
+
+fn uploadIfChanged(backend: anytype, state: *const State, path: []const u8, content_type: []const u8, uploaded: *?[]const u8) !void {
+    const sha: []const u8 = try backend.fetchSha(path);
+    if (uploaded.*) |last| {
+        if (mem.eql(u8, last, sha)) return;
+    }
+    // The sha was read first: a commit in between is uploaded again next tick.
+    const bytes: []const u8 = try backend.fetchBytes(path);
+    if (mem.eql(u8, content_type, json_type)) {
+        const document = try parseHistoryDocument(backend.allocator, bytes);
+        for (document.items, 0..) |entry, index| validateTree(backend.allocator, entry) catch |err| {
+            std.log.warn("{s}: entry {d} is refused", .{ path, index });
+            return err;
+        };
+    }
+    try backend.upload(path, bytes, content_type);
+    uploaded.* = sha;
+    try backend.save(state.*);
 }
 
 fn reportMissing(backend: anytype, state: *State) !void {
@@ -281,9 +298,11 @@ fn parseConfig(allocator: Allocator, init: std.process.Init) !Config {
     var config = Config{
         .zulip = try zulip.Config.fromEnv(env),
         .github_token = env.get("GITHUB_TOKEN") orelse return error.MissingGithubToken,
-        .buildkite_token = env.get("BUILDKITE_TOKEN") orelse return error.MissingBuildkiteToken,
+        .buildkite_token = env.get("BUILDKITE_TOKEN") orelse "",
         .state_path = try allocator.print("{s}/.local/state/benchmark-worker/state.json", .{home}),
     };
+    // The template in the README has the name without a value.
+    if (config.buildkite_token.len == 0) return error.MissingBuildkiteToken;
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
     defer args.deinit();
     _ = args.next();
@@ -404,7 +423,7 @@ fn missingReportDue(latest_timestamp: []const u8, reported_for: ?[]const u8, now
 
 /// Epoch seconds for ISO-8601 UTC timestamps: parses the
 /// `YYYY-MM-DDTHH:MM:SS` prefix only; null if malformed/out of range.
-fn parseTimestampSec(timestamp: []const u8) ?i64 {
+pub fn parseTimestampSec(timestamp: []const u8) ?i64 {
     if (timestamp.len < 19) return null;
     if (timestamp[4] != '-' or timestamp[7] != '-' or timestamp[10] != 'T' or timestamp[13] != ':' or timestamp[16] != ':') return null;
     const year = parseFixedDigits(timestamp[0..4]) orelse return null;
@@ -812,7 +831,7 @@ test "parseState accepts older files, ignoring what they no longer mean, and rej
     const old = try parseState(alloc, "{\"last_timestamp\":\"2026-12-24T12:09:02.915Z\",\"last_failed_run_id\":49154435962,\"dashboard_index_sha\":\"i\",\"last_comparison_build\":7}");
     try testing.expectEqual(@as(i64, 7), old.value.last_comparison_build);
     // Uploaded once more, which does no harm.
-    try testing.expect(old.value.uploaded_shas[0] == null);
+    try testing.expect(old.value.uploaded.comparisons == null);
     for ([_][]const u8{ "{", "", "[]", "{\"last_comparison_build\":\"x\"}" }) |bytes|
         try testing.expectError(error.InvalidState, parseState(alloc, bytes));
 }
@@ -827,11 +846,11 @@ test "state is saved whole and a corrupt file fails closed" {
     const path = try alloc.print(".zig-cache/tmp/{s}/state.json", .{&tmp.sub_path});
     try testing.expect((try loadState(alloc, io, path)) == null);
 
-    try saveState(alloc, io, path, .{ .last_missing_report_for = "t", .uploaded_shas = .{ "c", null, "i" }, .publish_failing = true, .last_comparison_build = 3 });
+    try saveState(alloc, io, path, .{ .last_missing_report_for = "t", .uploaded = .{ .comparisons = "c", .index = "i" }, .publish_failing = true, .last_comparison_build = 3 });
     const loaded = (try loadState(alloc, io, path)).?;
     try testing.expectEqualStrings("t", loaded.last_missing_report_for.?);
-    try testing.expectEqualStrings("c", loaded.uploaded_shas[0].?);
-    try testing.expect(loaded.uploaded_shas[1] == null);
+    try testing.expectEqualStrings("c", loaded.uploaded.comparisons.?);
+    try testing.expect(loaded.uploaded.history == null);
     try testing.expect(loaded.publish_failing);
     try testing.expectEqual(@as(i64, 3), loaded.last_comparison_build);
     // The temp file was renamed into place, not left behind.
@@ -929,7 +948,20 @@ const MockGithubOutcome = struct {
     count: usize = 0,
 };
 
-fn runGithubGetAgainstMock(allocator: Allocator, response_template: []const u8) !MockGithubOutcome {
+/// Makes the request under test and returns the body.
+const MockCall = fn (Allocator, *std.http.Client, []const u8) anyerror![]const u8;
+
+fn mockGithubGet(allocator: Allocator, client: *std.http.Client, url: []const u8) ![]const u8 {
+    return githubGet(allocator, client, "mock-token-123", url, history_accept);
+}
+
+fn mockHttpRequest(allocator: Allocator, client: *std.http.Client, url: []const u8) ![]const u8 {
+    const headers = [_]std.http.Header{.{ .name = "Authorization", .value = "Bearer mock-token-123" }};
+    const reply = try httpRequest(allocator, client, .GET, url, &headers, null, 9);
+    return allocator.print("{d} {s}", .{ reply.status, reply.body });
+}
+
+fn runAgainstMock(allocator: Allocator, response_template: []const u8, call: *const MockCall) !MockGithubOutcome {
     const io = std.testing.io;
     var addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var server = try addr.listen(io, .{});
@@ -949,7 +981,7 @@ fn runGithubGetAgainstMock(allocator: Allocator, response_template: []const u8) 
     const url = try allocator.print("http://127.0.0.1:{d}/history.json", .{port});
 
     var outcome: MockGithubOutcome = .{};
-    outcome.body = githubGet(allocator, &client, "mock-token-123", url, history_accept) catch |err| blk: {
+    outcome.body = call(allocator, &client, url) catch |err| blk: {
         outcome.err = err;
         break :blk null;
     };
@@ -966,7 +998,7 @@ fn runGithubGetAgainstMock(allocator: Allocator, response_template: []const u8) 
 test "githubGet sends Authorization on the wire and returns the raw body" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const outcome = try runGithubGetAgainstMock(arena.allocator(), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
+    const outcome = try runAgainstMock(arena.allocator(), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]", mockGithubGet);
     try std.testing.expect(outcome.err == null);
     try std.testing.expectEqualStrings("[]", outcome.body.?);
     try std.testing.expectEqual(@as(usize, 1), outcome.count);
@@ -979,7 +1011,7 @@ test "githubGet sends Authorization on the wire and returns the raw body" {
 test "githubGet maps a non-2xx status to GithubHttpStatus" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const outcome = try runGithubGetAgainstMock(arena.allocator(), "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    const outcome = try runAgainstMock(arena.allocator(), "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", mockGithubGet);
     try std.testing.expect(outcome.err.? == error.GithubHttpStatus);
     try std.testing.expectEqual(@as(usize, 1), outcome.count);
     try std.testing.expect(mem.find(u8, outcome.request, "Authorization: Bearer mock-token-123") != null);
@@ -988,13 +1020,55 @@ test "githubGet maps a non-2xx status to GithubHttpStatus" {
 test "githubGet does not follow redirects" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const outcome = try runGithubGetAgainstMock(arena.allocator(), "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    const outcome = try runAgainstMock(arena.allocator(), "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", mockGithubGet);
     // .not_allowed turns the redirect into an error before any replay;
     // the mock must have seen exactly one request (no second fetch
     // carrying the Authorization header to the redirect target).
     try std.testing.expect(outcome.err != null);
     try std.testing.expectEqual(@as(usize, 1), outcome.count);
     try std.testing.expectEqual(@as(usize, 0), outcome.second_request_len);
+}
+
+test "httpRequest returns a redirect as its status and does not follow it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const outcome = try runAgainstMock(arena.allocator(), "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", mockHttpRequest);
+    try testing.expectEqualStrings("302 ", outcome.body.?);
+    try testing.expectEqual(@as(usize, 1), outcome.count);
+    try testing.expect(mem.find(u8, outcome.request, "Authorization: Bearer mock-token-123") != null);
+    // The job of `worker_user_agent`: one header, not a second beside the client's own.
+    try testing.expectEqual(@as(usize, 1), mem.count(u8, outcome.request, "ser-agent: ") + mem.count(u8, outcome.request, "ser-Agent: "));
+}
+
+test "httpRequest refuses a body over its limit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const at_limit = try runAgainstMock(arena.allocator(), "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n123456789", mockHttpRequest);
+    try testing.expectEqualStrings("200 123456789", at_limit.body.?);
+    const over = try runAgainstMock(arena.allocator(), "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n1234567890", mockHttpRequest);
+    try testing.expectEqual(error.ResponseTooLarge, over.err.?);
+}
+
+test "--check-only commits, uploads, posts and saves nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try alloc.print(".zig-cache/tmp/{s}/state.json", .{&tmp.sub_path});
+    // It cannot allocate, so a request fails before it connects.
+    var client: std.http.Client = .{ .allocator = testing.failing_allocator, .io = testing.io };
+    const config: Config = .{ .zulip = .{ .server = "http://127.0.0.1:1", .email = "", .api_key = "" }, .github_token = "", .buildkite_token = "", .state_path = path, .check_only = true };
+    var backend: GithubBackend = .{
+        .allocator = alloc,
+        .ctx = .{ .allocator = alloc, .io = testing.io, .client = &client, .config = config },
+        .zclient = .{ .allocator = alloc, .http = &client, .config = config.zulip },
+    };
+    try backend.commitComparisons("[]", "sha", 1);
+    try backend.upload("index.html", "<html>", "text/html");
+    try backend.notify("topic", "text");
+    try backend.save(.{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, path, .{}));
 }
 
 test "isIsoUtcTimestamp takes seconds with an optional fraction, in UTC" {
@@ -1126,6 +1200,8 @@ test "tick: data that could inject HTML is not uploaded" {
         if (mem.eql(u8, which, "history")) fake.history = bad else fake.comparisons = bad;
         var state: State = .{};
         try testing.expectError(error.ResultsUnsafeString, tick(&fake, &state));
+        // The other files are, so a repaired page is not kept back.
+        try testing.expectEqual(dashboard_files.len - 1, fake.uploads.items.len);
         for (fake.uploads.items) |path| try testing.expect(mem.find(u8, path, which) == null);
     }
 }

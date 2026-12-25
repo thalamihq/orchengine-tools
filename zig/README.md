@@ -750,6 +750,9 @@ set -a; . ~/.config/benchmark-worker/env; set +a
 ~/.local/bin/benchmark-worker --check-only
 ```
 
+Copy the state file before installing another version: an older worker may refuse
+the state of a newer one.
+
 When a step starts failing, it posts one message to the `Benchmark publishing`
 topic of `#benchmarks`, and not again until a tick had no failure. The other steps
 still run, the unit exits non-zero, and the next tick retries.
